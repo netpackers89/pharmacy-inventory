@@ -1,0 +1,157 @@
+.medicine-setup {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--border, #dbe3ec);
+  border-radius: 14px;
+  background: var(--surface, #fff);
+  color: var(--text-main, #172033);
+}
+
+.medicine-setup__header,
+.medicine-setup__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.medicine-setup__header h3,
+.medicine-setup__grid h4 {
+  margin: 0;
+}
+
+.medicine-setup__header p,
+.medicine-setup__grid small,
+.medicine-setup__hint,
+.medicine-setup__details {
+  color: var(--text-muted, #64748b);
+  font-size: 0.82rem;
+}
+
+.medicine-setup__header p {
+  margin: 4px 0 0;
+}
+
+.medicine-setup__status {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  border-radius: 999px;
+  background: var(--surface-alt, #e2e8f0);
+  color: var(--text-main, #334155);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.medicine-setup__status.complete { background: var(--success-bg, #dcfce7); color: var(--success, #166534); }
+.medicine-setup__status.incomplete { background: var(--warning-bg, #fef3c7); color: var(--warning, #92400e); }
+.medicine-setup__status.unverified { background: var(--surface-alt, #dbeafe); color: var(--primary, #1d4ed8); }
+.medicine-setup__status.invalid { background: var(--danger-bg, #fee2e2); color: var(--danger, #b91c1c); }
+
+.medicine-setup__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.medicine-setup__grid h4 {
+  grid-column: 1 / -1;
+  padding-top: 7px;
+  border-top: 1px solid var(--border, #dbe3ec);
+  font-size: 0.92rem;
+}
+
+.medicine-setup__grid label {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  min-width: 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.medicine-setup__grid input,
+.medicine-setup__grid select {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong, #cbd5e1);
+  border-radius: 8px;
+  background: var(--surface, #fff);
+  color: inherit;
+  font: inherit;
+}
+
+.medicine-setup__grid input[readonly] {
+  background: var(--surface-alt, #f8fafc);
+}
+
+.medicine-setup__grid small {
+  display: block;
+  font-weight: 400;
+}
+
+.medicine-setup__wide,
+.medicine-setup__hint {
+  grid-column: 1 / -1;
+}
+
+.medicine-setup__grid .medicine-setup__check,
+.medicine-setup__verify {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+}
+
+.medicine-setup__check input,
+.medicine-setup__verify input {
+  width: 16px;
+  min-height: 16px;
+  margin: 0;
+}
+
+.medicine-setup__verify {
+  font-weight: 600;
+}
+
+.medicine-setup__details { margin: 0; }
+.medicine-setup__error { margin: 0; color: #b91c1c; font-size: 0.84rem; }
+.medicine-setup__actions { justify-content: flex-end; flex-wrap: wrap; }
+.medicine-setup__actions .btn { display: inline-flex; align-items: center; gap: 6px; }
+.medicine-setup .required { color: #b91c1c; }
+
+.pos-medicine-setup-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border, #dbe3ec);
+  border-radius: 9px;
+  background: var(--surface-alt, #f8fafc);
+  color: var(--text-main, #172033);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8rem;
+}
+
+.pos-medicine-setup-status span { flex-basis: 100%; color: var(--text-muted, #64748b); font-size: 0.74rem; }
+.pos-medicine-setup-status.complete strong { color: var(--success, #166534); }
+.pos-medicine-setup-status.incomplete strong { color: var(--warning, #92400e); }
+.pos-medicine-setup-status.unverified strong { color: var(--primary, #1d4ed8); }
+.pos-medicine-setup-status.invalid strong { color: var(--danger, #b91c1c); }
+
+@media (max-width: 640px) {
+  .medicine-setup { padding: 12px; }
+  .medicine-setup__header { align-items: flex-start; flex-direction: column; }
+  .medicine-setup__grid { grid-template-columns: minmax(0, 1fr); }
+  .medicine-setup__wide,
+  .medicine-setup__hint,
+  .medicine-setup__grid h4 { grid-column: 1; }
+  .medicine-setup__actions { justify-content: stretch; }
+  .medicine-setup__actions .btn { flex: 1; justify-content: center; }
+}

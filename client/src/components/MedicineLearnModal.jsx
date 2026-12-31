@@ -80,6 +80,8 @@ export const MedicineLearnModal = ({
   onDeleteRequest,
   onSell,
   onResupply,
+  onEditResupply,
+  editActionLabel = 'Edit medicine',
 }) => {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -313,7 +315,7 @@ export const MedicineLearnModal = ({
               <div className="lm__actions" ref={menuRef}>
                 {showQuickEdit && (
                   <button type="button" className="lm__quick-edit" onClick={() => onEdit(med)}>
-                    <Edit size={14} /> <span>Edit</span>
+                    <Edit size={14} /> <span>{editActionLabel}</span>
                   </button>
                 )}
                 <button
@@ -337,7 +339,7 @@ export const MedicineLearnModal = ({
                         className={showQuickEdit ? 'lm__menu-edit' : undefined}
                         onClick={() => { setMenuOpen(false); onEdit(med); }}
                       >
-                        <Edit size={14} /> Edit medicine
+                        <Edit size={14} /> {editActionLabel}
                       </button>
                     )}
                     {canToggleStatus && (
@@ -381,7 +383,9 @@ export const MedicineLearnModal = ({
               </div>
 
               <div className="lm__detail-main">
-                <span className="lm__detail-rx">{med.prescription_type || 'OTC'}</span>
+                <span className="lm__detail-rx">{!med.prescription_type || med.prescription_type === 'MISSING'
+                  ? 'UNCLASSIFIED — VERIFY'
+                  : med.prescription_type}</span>
 
                 <h1 className="lm__detail-title">{med.generic_name}</h1>
 
@@ -506,18 +510,40 @@ export const MedicineLearnModal = ({
                 ) : (
                   <div className="lm-batch-scroll">
                     <table className="custom-table lm-batch-table">
-                      <thead><tr><th>Batch</th><th>Supplier</th><th>Mfg Date</th><th>Expiry</th><th>ABC / VEN</th><th>Buy</th><th>Sell</th><th>Stock</th></tr></thead>
+                      <thead><tr>
+                        <th>Batch</th><th>Supplier</th><th>Received</th><th>Invoice / FS</th>
+                        <th>Barcode</th><th>QR code</th><th>ABC / VEN</th><th>Shelf</th>
+                        <th>Mfg Date</th><th>Expiry</th><th>Buy</th><th>Sell</th><th>Stock</th>
+                        {onEditResupply && <th>Actions</th>}
+                      </tr></thead>
                       <tbody>
                         {batches.map((b) => (
                           <tr key={b.batch_id}>
                             <td><strong className="td-strong">{b.batch_number || '—'}</strong></td>
                             <td>{b.supplier_name || '—'}</td>
+                            <td>{fmtDate(b.received_date)}</td>
+                            <td>{b.fs_number || b.invoice_number || '—'}</td>
+                            <td>{b.barcode || '—'}</td>
+                            <td className="lm-batch-qr">{b.qr_code || '—'}</td>
+                            <td>{[b.abc_category, b.ven_category].filter(Boolean).join(' / ') || '—'}</td>
+                            <td>{b.shelf_location || '—'}</td>
                             <td>{fmtDate(b.manufacture_date)}</td>
                             <td>{fmtExpiry(b.expiry_date)}</td>
-                            <td>{[b.abc_category, b.ven_category].filter(Boolean).join(' / ') || '—'}</td>
                             <td>{fmtMoney(b.buy_price)}</td>
                             <td>{fmtMoney(b.sell_price)}</td>
                             <td><span className={`badge ${Number(b.stock_quantity) === 0 ? 'badge-danger' : Number(b.stock_quantity) < 10 ? 'badge-warning' : 'badge-secondary'}`}>{b.stock_quantity || 0}</span></td>
+                            {onEditResupply && (
+                              <td>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  disabled={!b.resupply_id}
+                                  onClick={() => onEditResupply(b)}
+                                >
+                                  <Edit size={13} /> Edit Resupply
+                                </button>
+                              </td>
+                            )}
                           </tr>
                         ))}
                       </tbody>
@@ -598,10 +624,6 @@ export const MedicineLearnModal = ({
 };
 
 export default MedicineLearnModal;
-
-
-
-
 
 
 

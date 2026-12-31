@@ -11,7 +11,7 @@ import { Pagination } from '../components/ui';
 import {
   TrendingUp, Package, DollarSign, ShoppingBag,
   AlertTriangle, Activity, BarChart2, Users, Download, RefreshCw, Shield,
-  Send, FileSpreadsheet, Bell, Loader2
+  Send, FileSpreadsheet, Bell, Loader2, Search
 } from 'lucide-react';
 
 const TABS = [
@@ -204,7 +204,14 @@ const OverviewTab = () => {
 // ─── SALES ────────────────────────────────────────────────────────────────────
 const SalesTab = ({ from, to }) => {
   const [data, setData] = useState(null);
-  useEffect(() => { reportsAPI.getSales({ from, to }).then(r => setData(r.data)).catch(() => {}); }, [from, to]);
+  const [search, setSearch] = useState('');
+  useEffect(() => {
+    let cancelled = false;
+    reportsAPI.getSales({ from, to, ...(search.trim() ? { search: search.trim() } : {}) })
+      .then((r) => { if (!cancelled) setData(r.data); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [from, to, search]);
   if (!data) return <Loading />;
   const { summary, items } = data;
 
@@ -223,14 +230,27 @@ const SalesTab = ({ from, to }) => {
       <div className="report-card" style={{ marginTop: '1.5rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
           <h3 className="report-card-title">Sales Detail</h3>
-          <ExportCSV data={items} filename={`sales_${from}_${to}.csv`} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+            <div className="smart-search-input-wrap" style={{ maxWidth: '360px' }}>
+              <Search size={15} />
+              <input
+                type="text"
+                placeholder="Search invoice, cashier, medicine or date…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                aria-label="Search sales by invoice, cashier, medicine or date"
+              />
+            </div>
+            <ExportCSV data={items} filename={`sales_${from}_${to}.csv`} />
+          </div>
         </div>
         <div style={{ overflowX: 'auto' }}>
           <table className="custom-table">
-            <thead><tr><th>Date</th><th>Medicine</th><th>Qty</th><th>Unit Price</th><th>Discount</th><th>Total</th><th>Pharmacist</th></tr></thead>
+            <thead><tr><th>Invoice</th><th>Date</th><th>Medicine</th><th>Qty</th><th>Unit Price</th><th>Discount</th><th>Total</th><th>Cashier</th></tr></thead>
             <tbody>
               {items.slice(0, 100).map((row, i) => (
                 <tr key={i}>
+                  <td>{row.invoice_number || row.sale_id}</td>
                   <td style={{ whiteSpace: 'nowrap' }}>{fmtDate(row.sale_date)}</td>
                   <td><strong>{row.generic_name}</strong> {row.brand_name && <span style={{ color: '#94a3b8', fontSize: '0.78rem' }}>({row.brand_name})</span>}</td>
                   <td>{row.quantity}</td>
@@ -240,7 +260,7 @@ const SalesTab = ({ from, to }) => {
                   <td>{row.pharmacist}</td>
                 </tr>
               ))}
-              {items.length === 0 && <tr><td colSpan="7" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>No sales data for this period.</td></tr>}
+              {items.length === 0 && <tr><td colSpan="8" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>{search.trim() ? 'No sales match your search in this date range.' : 'No sales data for this period.'}</td></tr>}
             </tbody>
           </table>
         </div>

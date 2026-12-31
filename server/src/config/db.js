@@ -39,10 +39,12 @@ const initializeDB = async () => {
       `ALTER TABLE batches ADD COLUMN IF NOT EXISTS single_doses_received INTEGER`,
       // Sale metadata used by POS dispensing records
       `ALTER TABLE sales ADD COLUMN IF NOT EXISTS override_reason VARCHAR(255)`,
+      `ALTER TABLE sales ADD COLUMN IF NOT EXISTS cash_received NUMERIC(14, 2)`,
       `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS dose_per_admin INTEGER`,
       `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS frequency_code VARCHAR(10)`,
       `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS duration_days INTEGER`,
       `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS route_of_admin VARCHAR(20)`,
+      `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS prescription_date DATE`,
       `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS required_qty INTEGER`,
       `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS dispensing_unit VARCHAR(50)`,
       `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS counseling_note TEXT`,
@@ -59,6 +61,11 @@ const initializeDB = async () => {
     `ALTER TABLE sub_categories ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP(0) NOT NULL DEFAULT CURRENT_TIMESTAMP`,
     `ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP(0) NOT NULL DEFAULT CURRENT_TIMESTAMP`,
         `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS image_url TEXT`,
+    `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS bottle_size_ml NUMERIC(10, 2)`,
+    `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS tube_capacity_g NUMERIC(10, 2)`,
+    `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS packaging_verified BOOLEAN NOT NULL DEFAULT FALSE`,
+    `ALTER TABLE batches ADD COLUMN IF NOT EXISTS bottle_size_ml NUMERIC(10, 2)`,
+    `ALTER TABLE batches ADD COLUMN IF NOT EXISTS packaging_verified BOOLEAN NOT NULL DEFAULT FALSE`,
     `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS mass NUMERIC(12, 3)`,
     `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS mass_unit VARCHAR(10)`,
     // Optional pronunciation guides for the browser Text-to-Speech feature.
@@ -81,6 +88,7 @@ const initializeDB = async () => {
     `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS inner_boxes_per_outer_box INTEGER`,
     // May the pharmacy open a strip/box and sell individual single doses?
     `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS allow_open_package BOOLEAN NOT NULL DEFAULT TRUE`,
+    `ALTER TABLE medicines ALTER COLUMN allow_open_package SET DEFAULT FALSE`,
     // Commercial price per dispensing unit (NULL = derive from the batch price).
     `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS sell_price_unit NUMERIC(12, 2)`,
     `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS sell_price_strip NUMERIC(12, 2)`,
@@ -100,6 +108,10 @@ const initializeDB = async () => {
     // Auditable dispensing on each sold line: WHICH unit and HOW MANY of it.
     `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS package_qty INTEGER`,
     `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS frequency_interval NUMERIC(6, 2)`,
+    `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS is_manual_override BOOLEAN NOT NULL DEFAULT FALSE`,
+    `ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS bottle_size_ml NUMERIC(10, 2)`,
+    // Inhaler/device capacity for device-based dispensing calculations
+    `ALTER TABLE medicines ADD COLUMN IF NOT EXISTS puff_capacity INTEGER`,
   ];
   // System-level security events (failed logins of unknown accounts,
   // lockouts) have NO user row — audit columns must be nullable.
@@ -145,18 +157,32 @@ const initializeDB = async () => {
           UNIQUE(category_id, name)
       );
 
+      CREATE TABLE IF NOT EXISTS manufacturers (
+          manufacturer_id bigserial PRIMARY KEY,
+          name VARCHAR(200) NOT NULL,
+          country_code CHAR(2),
+          contact_info VARCHAR(250),
+          website VARCHAR(250),
+          notes TEXT,
+          created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
       CREATE TABLE IF NOT EXISTS medicines (
           medicine_id bigserial PRIMARY KEY,
           category_id BIGINT REFERENCES categories(category_id),
           sub_category_id BIGINT REFERENCES sub_categories(sub_category_id),
+          manufacturer_id BIGINT REFERENCES manufacturers(manufacturer_id) ON DELETE SET NULL,
           generic_name VARCHAR(150) NOT NULL,
           brand_name VARCHAR(150),
           strength VARCHAR(100) NOT NULL,
           dosage_form VARCHAR(100) NOT NULL,
+          drug_class VARCHAR(150),
           mass NUMERIC(12, 3),
           mass_unit VARCHAR(10),
           manufacturer VARCHAR(150),
           country VARCHAR(100),
+          country_code CHAR(2),
           route VARCHAR(100),
           prescription_type VARCHAR(255) CHECK (prescription_type IN('OTC', 'PRESCRIPTION', 'CONTROLLED')),
           description TEXT,
@@ -169,6 +195,9 @@ const initializeDB = async () => {
           max_level INTEGER DEFAULT 500,
           status VARCHAR(255) CHECK (status IN('ACTIVE', 'INACTIVE')) NOT NULL DEFAULT 'ACTIVE',
           image_url TEXT,
+          bottle_size_ml NUMERIC(10, 2),
+          tube_capacity_g NUMERIC(10, 2),
+          packaging_verified BOOLEAN NOT NULL DEFAULT FALSE,
           pronunciation_english TEXT,
           pronunciation_amharic TEXT,
           -- Packaging hierarchy + dispensing template (see safeColumns above)
@@ -176,7 +205,7 @@ const initializeDB = async () => {
           units_per_strip INTEGER,
           strips_per_inner_box INTEGER,
           inner_boxes_per_outer_box INTEGER,
-          allow_open_package BOOLEAN NOT NULL DEFAULT TRUE,
+          allow_open_package BOOLEAN NOT NULL DEFAULT FALSE,
           sell_price_unit NUMERIC(12, 2),
           sell_price_strip NUMERIC(12, 2),
           sell_price_inner_box NUMERIC(12, 2),
@@ -215,6 +244,8 @@ const initializeDB = async () => {
           maximum_stock INTEGER,
           barcode VARCHAR(100),
           qr_code TEXT,
+          bottle_size_ml NUMERIC(10, 2),
+          packaging_verified BOOLEAN NOT NULL DEFAULT FALSE,
           abc_category VARCHAR(10) CHECK (abc_category IN('A', 'B', 'C')),
           ven_category VARCHAR(10) CHECK (ven_category IN('V', 'E', 'N')),
           status VARCHAR(255) CHECK (status IN('ACTIVE', 'EXPIRED', 'DEPLETED', 'INACTIVE')) NOT NULL DEFAULT 'ACTIVE',
@@ -254,6 +285,7 @@ const initializeDB = async () => {
           subtotal DECIMAL(14, 2) NOT NULL DEFAULT 0,
           discount DECIMAL(14, 2) NOT NULL DEFAULT 0,
           tax DECIMAL(14, 2) NOT NULL DEFAULT 0,
+          cash_received NUMERIC(14, 2),
           total_amount DECIMAL(14, 2) NOT NULL DEFAULT 0,
           paid_amount DECIMAL(14, 2) NOT NULL DEFAULT 0,
           payment_method VARCHAR(255) CHECK (payment_method IN('CASH', 'CARD', 'TRANSFER', 'OTHER')),
@@ -276,9 +308,12 @@ const initializeDB = async () => {
           frequency_interval NUMERIC(6, 2),
           duration_days INTEGER,
           route_of_admin VARCHAR(20),
+          prescription_date DATE,
           required_qty INTEGER,
           dispensing_unit VARCHAR(50),
-          counseling_note TEXT
+          counseling_note TEXT,
+          is_manual_override BOOLEAN NOT NULL DEFAULT FALSE,
+          bottle_size_ml NUMERIC(10, 2)
       );
 
       CREATE TABLE IF NOT EXISTS stock_movements (
@@ -288,7 +323,7 @@ const initializeDB = async () => {
           user_id BIGINT NOT NULL REFERENCES users(user_id),
           movement_type VARCHAR(50) CHECK (movement_type IN(
             'RESUPPLY','SALE','RETURN','DAMAGE','EXPIRY','ADJUSTMENT',
-            'PHYSICAL_COUNT','TRANSFER_IN','TRANSFER_OUT','OPENING_BALANCE'
+            'TRANSFER_IN','TRANSFER_OUT','OPENING_BALANCE'
           )) NOT NULL,
           quantity INTEGER NOT NULL,
           previous_stock INTEGER NOT NULL,
@@ -360,28 +395,6 @@ const initializeDB = async () => {
           logout_reason VARCHAR(50)
       );
 
-      CREATE TABLE IF NOT EXISTS physical_counts (
-          physical_count_id bigserial PRIMARY KEY,
-          user_id BIGINT NOT NULL REFERENCES users(user_id),
-          reference_number VARCHAR(50),
-          notes TEXT,
-          status VARCHAR(20) CHECK (status IN('PENDING','APPROVED','REJECTED')) NOT NULL DEFAULT 'APPROVED',
-          approved_by BIGINT REFERENCES users(user_id),
-          approved_at TIMESTAMP(0) WITHOUT TIME ZONE,
-          created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );
-
-      CREATE TABLE IF NOT EXISTS physical_count_items (
-          item_id bigserial PRIMARY KEY,
-          physical_count_id BIGINT NOT NULL REFERENCES physical_counts(physical_count_id),
-          batch_id BIGINT NOT NULL REFERENCES batches(batch_id),
-          system_quantity INTEGER NOT NULL,
-          physical_quantity INTEGER NOT NULL,
-          variance INTEGER NOT NULL,
-          reason VARCHAR(100),
-          notes TEXT
-      );
-
       CREATE TABLE IF NOT EXISTS settings (
           setting_key VARCHAR(100) PRIMARY KEY,
           setting_value TEXT NOT NULL,
@@ -394,6 +407,10 @@ const initializeDB = async () => {
     await client.query(`
       ALTER TABLE medicines ADD COLUMN IF NOT EXISTS manufacturer VARCHAR(150);
       ALTER TABLE medicines ADD COLUMN IF NOT EXISTS country VARCHAR(100);
+      ALTER TABLE medicines ADD COLUMN IF NOT EXISTS manufacturer_id BIGINT REFERENCES manufacturers(manufacturer_id) ON DELETE SET NULL;
+      ALTER TABLE medicines ADD COLUMN IF NOT EXISTS country_code CHAR(2);
+      ALTER TABLE medicines ADD COLUMN IF NOT EXISTS drug_class VARCHAR(150);
+      CREATE UNIQUE INDEX IF NOT EXISTS manufacturers_normalized_name_uidx ON manufacturers (LOWER(TRIM(name)));
       ALTER TABLE medicines ADD COLUMN IF NOT EXISTS reorder_level INTEGER DEFAULT 50;
       ALTER TABLE medicines ADD COLUMN IF NOT EXISTS max_level INTEGER DEFAULT 500;
       ALTER TABLE medicines ADD COLUMN IF NOT EXISTS mass DECIMAL(12,4);
@@ -401,6 +418,7 @@ const initializeDB = async () => {
 
       ALTER TABLE batches ADD COLUMN IF NOT EXISTS minimum_stock INTEGER DEFAULT 0;
       ALTER TABLE batches ADD COLUMN IF NOT EXISTS maximum_stock INTEGER;
+      ALTER TABLE batches ADD COLUMN IF NOT EXISTS shelf_location VARCHAR(100);
       ALTER TABLE batches ADD COLUMN IF NOT EXISTS barcode VARCHAR(100);
       ALTER TABLE batches ADD COLUMN IF NOT EXISTS qr_code TEXT;
       ALTER TABLE batches ADD COLUMN IF NOT EXISTS abc_category CHAR(1);
@@ -429,12 +447,200 @@ const initializeDB = async () => {
       ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS medicine_id BIGINT REFERENCES medicines(medicine_id);
       ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS reference_type VARCHAR(50);
       ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS reason VARCHAR(100);
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS customer_name VARCHAR(150);
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS customer_phone VARCHAR(50);
+      ALTER TABLE sales ADD COLUMN IF NOT EXISTS due_date DATE;
+      ALTER TABLE resupplies ADD COLUMN IF NOT EXISTS due_date DATE;
+      ALTER TABLE batches ADD COLUMN IF NOT EXISTS packaging_unit VARCHAR(20) NOT NULL DEFAULT 'SINGLE_DOSE';
+      ALTER TABLE batches ADD COLUMN IF NOT EXISTS units_per_package INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE batches ADD COLUMN IF NOT EXISTS single_doses_received INTEGER;
+      DO $batch_receipt_migration$
+      DECLARE existing_constraint RECORD;
+      BEGIN
+        FOR existing_constraint IN
+          SELECT conname
+          FROM pg_constraint
+          WHERE conrelid = 'batches'::regclass
+            AND contype = 'u'
+            AND REPLACE(pg_get_constraintdef(oid), ' ', '') = 'UNIQUE(medicine_id,batch_number)'
+        LOOP
+          EXECUTE format('ALTER TABLE batches DROP CONSTRAINT %I', existing_constraint.conname);
+        END LOOP;
+      END;
+      $batch_receipt_migration$;
+      CREATE INDEX IF NOT EXISTS batches_medicine_batch_lookup_idx ON batches (medicine_id, batch_number);
+      /* ── SUPPLIER INVOICES (FS Number based shared financial record) ── */
+      CREATE TABLE IF NOT EXISTS supplier_invoices (
+          invoice_id bigserial PRIMARY KEY,
+          supplier_id BIGINT NOT NULL REFERENCES suppliers(supplier_id),
+          fs_number VARCHAR(100) NOT NULL,
+          total_amount DECIMAL(14, 2) NOT NULL DEFAULT 0 CHECK (total_amount >= 0),
+          paid_amount DECIMAL(14, 2) NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
+          balance_due DECIMAL(14, 2) NOT NULL DEFAULT 0 CHECK (balance_due >= 0),
+          payment_status VARCHAR(20) NOT NULL DEFAULT 'UNPAID' CHECK (payment_status IN ('UNPAID', 'PARTIAL', 'PAID')),
+          due_date DATE,
+          created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(supplier_id, fs_number)
+      );
+      ALTER TABLE supplier_invoices ADD COLUMN IF NOT EXISTS due_date DATE;
+      CREATE INDEX IF NOT EXISTS supplier_invoices_supplier_idx ON supplier_invoices(supplier_id);
+      CREATE INDEX IF NOT EXISTS supplier_invoices_fs_idx ON supplier_invoices(fs_number);
+      CREATE INDEX IF NOT EXISTS supplier_invoices_status_idx ON supplier_invoices(payment_status) WHERE balance_due > 0;
+
+      /* Link stock batches to supplier invoices (one invoice = many stock receipts) */
+      ALTER TABLE batches ADD COLUMN IF NOT EXISTS invoice_id BIGINT REFERENCES supplier_invoices(invoice_id);
+      CREATE INDEX IF NOT EXISTS batches_invoice_id_idx ON batches(invoice_id);
+
+      CREATE TABLE IF NOT EXISTS credit_accounts (
+        credit_account_id BIGSERIAL PRIMARY KEY,
+        transaction_type VARCHAR(20) NOT NULL CHECK (transaction_type IN ('SALE', 'PURCHASE')),
+        sale_id BIGINT REFERENCES sales(sale_id),
+        resupply_id BIGINT REFERENCES resupplies(resupply_id),
+        total_amount NUMERIC(14,2) NOT NULL CHECK (total_amount >= 0),
+        paid_amount NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
+        balance_due NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (balance_due >= 0),
+        payment_status VARCHAR(10) NOT NULL CHECK (payment_status IN ('UNPAID', 'PARTIAL', 'PAID')),
+        payment_method VARCHAR(20) NOT NULL CHECK (payment_method IN ('FULL_CASH', 'CREDIT')),
+        party_name VARCHAR(150),
+        phone_number VARCHAR(50),
+        due_date DATE,
+        created_by BIGINT REFERENCES users(user_id),
+        created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CHECK ((transaction_type = 'SALE' AND sale_id IS NOT NULL AND resupply_id IS NULL)
+            OR (transaction_type = 'PURCHASE' AND resupply_id IS NOT NULL AND sale_id IS NULL)),
+        CHECK (paid_amount + balance_due = total_amount)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS credit_accounts_sale_unique
+        ON credit_accounts (sale_id) WHERE sale_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS credit_accounts_resupply_unique
+        ON credit_accounts (resupply_id) WHERE resupply_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS credit_accounts_due_idx
+        ON credit_accounts (due_date) WHERE balance_due > 0;
+      CREATE TABLE IF NOT EXISTS credit_payments (
+        credit_payment_id BIGSERIAL PRIMARY KEY,
+        credit_account_id BIGINT NOT NULL REFERENCES credit_accounts(credit_account_id),
+        amount NUMERIC(14,2) NOT NULL CHECK (amount > 0),
+        payment_date TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        payment_method VARCHAR(30) NOT NULL DEFAULT 'CASH',
+        recorded_by BIGINT REFERENCES users(user_id),
+        notes TEXT,
+        created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS supplier_invoice_payments (
+        payment_id BIGSERIAL PRIMARY KEY,
+        invoice_id BIGINT NOT NULL REFERENCES supplier_invoices(invoice_id),
+        amount NUMERIC(14, 2) NOT NULL CHECK (amount > 0),
+        payment_date DATE NOT NULL DEFAULT CURRENT_DATE,
+        payment_method VARCHAR(30) NOT NULL DEFAULT 'CASH',
+        notes TEXT,
+        recorded_by BIGINT REFERENCES users(user_id),
+        receipt_batch_id BIGINT REFERENCES batches(batch_id),
+        credit_payment_id BIGINT UNIQUE REFERENCES credit_payments(credit_payment_id),
+        audit_log_id BIGINT UNIQUE REFERENCES audit_logs(audit_id),
+        created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS supplier_invoice_payments_invoice_idx
+        ON supplier_invoice_payments(invoice_id, payment_date DESC, payment_id DESC);
+      ALTER TABLE credit_payments ADD COLUMN IF NOT EXISTS
+        supplier_invoice_payment_id BIGINT REFERENCES supplier_invoice_payments(payment_id);
+      INSERT INTO supplier_invoice_payments
+        (invoice_id, amount, payment_date, payment_method, notes, recorded_by,
+         receipt_batch_id, credit_payment_id)
+      SELECT si.invoice_id, cp.amount, cp.payment_date::date, cp.payment_method,
+             cp.notes, cp.recorded_by, receipt.batch_id, cp.credit_payment_id
+      FROM credit_payments cp
+      JOIN credit_accounts ca ON ca.credit_account_id = cp.credit_account_id
+      JOIN resupplies r ON r.resupply_id = ca.resupply_id
+      JOIN supplier_invoices si
+        ON si.supplier_id = r.supplier_id AND si.fs_number = UPPER(TRIM(r.invoice_number))
+      LEFT JOIN LATERAL (
+        SELECT b.batch_id
+        FROM resupply_items ri
+        JOIN batches b ON b.batch_id = ri.batch_id
+        WHERE ri.resupply_id = r.resupply_id AND b.invoice_id = si.invoice_id
+        ORDER BY b.batch_id
+        LIMIT 1
+      ) receipt ON TRUE
+      WHERE ca.transaction_type = 'PURCHASE'
+        AND cp.supplier_invoice_payment_id IS NULL
+      ON CONFLICT (credit_payment_id) DO NOTHING;
+      INSERT INTO supplier_invoice_payments
+        (invoice_id, amount, payment_date, payment_method, notes, recorded_by, audit_log_id)
+      SELECT si.invoice_id,
+             (al.new_values->>'amount')::numeric,
+             COALESCE(NULLIF(al.new_values->>'payment_date', '')::date, al.created_at::date),
+             COALESCE(NULLIF(al.new_values->>'payment_method', ''), 'CASH'),
+             al.description, al.user_id, al.audit_id
+      FROM audit_logs al
+      JOIN supplier_invoices si ON si.invoice_id = al.record_id
+      WHERE al.action = 'SUPPLIER_INVOICE_PAYMENT'
+        AND al.new_values ? 'amount'
+        AND (al.new_values->>'amount') ~ '^[0-9]+([.][0-9]+)?$'
+      ON CONFLICT (audit_log_id) DO NOTHING;
+      CREATE TABLE IF NOT EXISTS credit_reminder_log (
+        credit_account_id BIGINT NOT NULL REFERENCES credit_accounts(credit_account_id) ON DELETE CASCADE,
+        reminder_date DATE NOT NULL,
+        sent_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (credit_account_id, reminder_date)
+      );
       -- Categories / subcategories timestamp columns used by the controllers
       ALTER TABLE categories ADD COLUMN IF NOT EXISTS created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE categories ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE sub_categories ADD COLUMN IF NOT EXISTS created_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE sub_categories ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP;
     `);
+
+    await client.query(`
+      WITH legacy_manufacturers AS (
+        SELECT DISTINCT ON (LOWER(TRIM(m.manufacturer))) TRIM(m.manufacturer) AS name
+        FROM medicines m
+        WHERE NULLIF(TRIM(m.manufacturer), '') IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM manufacturers saved
+            WHERE LOWER(TRIM(saved.name)) = LOWER(TRIM(m.manufacturer))
+          )
+        ORDER BY LOWER(TRIM(m.manufacturer)), TRIM(m.manufacturer)
+      )
+      INSERT INTO manufacturers (name)
+      SELECT name FROM legacy_manufacturers
+      ON CONFLICT DO NOTHING
+    `);
+    await client.query(`
+      UPDATE medicines m
+      SET manufacturer_id = saved.manufacturer_id
+      FROM manufacturers saved
+      WHERE m.manufacturer_id IS NULL
+        AND NULLIF(TRIM(m.manufacturer), '') IS NOT NULL
+        AND LOWER(TRIM(saved.name)) = LOWER(TRIM(m.manufacturer))
+    `);
+
+    const { normalizeMedicineStrength } = require('../utils/medicineStrength');
+    const existingStrengths = await client.query(
+      'SELECT medicine_id, strength FROM medicines WHERE strength IS NOT NULL AND BTRIM(strength) <> \'\''
+    );
+    for (const medicine of existingStrengths.rows) {
+      try {
+        const strength = normalizeMedicineStrength(medicine.strength);
+        if (strength !== medicine.strength) {
+          await client.query('UPDATE medicines SET strength = $1 WHERE medicine_id = $2', [strength, medicine.medicine_id]);
+        }
+      } catch (error) {
+        console.warn(`Strength normalization skipped for medicine ${medicine.medicine_id}: ${error.message}`);
+      }
+    }
+    await client.query(`
+      WITH iso_countries AS (
+        SELECT code, name
+        FROM jsonb_to_recordset($1::jsonb) AS country(code text, name text)
+      )
+      UPDATE medicines medicine
+      SET country_code = country.code
+      FROM iso_countries country
+      WHERE medicine.country_code IS NULL
+        AND LOWER(TRIM(medicine.country)) = LOWER(country.name)
+    `, [JSON.stringify(require('../data/countries.json'))]);
 
     /*
      * OUTBOUND NOTIFICATION LEDGER (Telegram / future channels).
@@ -528,10 +734,10 @@ const initializeDB = async () => {
       CREATE INDEX IF NOT EXISTS audit_logs_user_id_index ON audit_logs(user_id);
       CREATE INDEX IF NOT EXISTS audit_logs_module_index ON audit_logs(module);
       CREATE INDEX IF NOT EXISTS audit_logs_created_at_index ON audit_logs(created_at);
+      CREATE INDEX IF NOT EXISTS audit_logs_technical_retention_index ON audit_logs(created_at, module)
+        WHERE module IN ('AUTH', 'SYSTEM', 'TECHNICAL');
       CREATE INDEX IF NOT EXISTS audit_logs_archive_job_id_index ON audit_logs(archive_job_id) WHERE archive_job_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS audit_archive_approvals_job_id_index ON audit_archive_approvals(archive_job_id);
-      CREATE INDEX IF NOT EXISTS physical_counts_user_id_index ON physical_counts(user_id);
-      CREATE INDEX IF NOT EXISTS physical_count_items_count_id_index ON physical_count_items(physical_count_id);
       CREATE INDEX IF NOT EXISTS user_sessions_user_id_index ON user_sessions(user_id);
     `);
 
@@ -554,7 +760,7 @@ const initializeDB = async () => {
      * A genuinely deleted medicine must remove its batches and the stock
      * derived from those batches together (no orphan inventory). Historical
      * business records — completed sales, sale_items, resupply history,
-     * stock movements, physical counts and audit logs — are DELIBERATELY left
+     * stock movements and audit logs — are DELIBERATELY left
      * WITHOUT a cascade: any reference to a batch of this medicine blocks the
      * DELETE at the database level, so the application-layer dependency check
      * in medicineController.hardDeleteMedicine can detect it and refuse

@@ -88,6 +88,7 @@ export const MedicineImage = ({
   contain = true,
   medicineId,
   medicine,
+  showFallback = true,
 }) => {
   const [failed, setFailed] = useState(false);
   /* Object URL of the locally cached copy, when one exists. */
@@ -148,7 +149,9 @@ export const MedicineImage = ({
    */
   const usable = localUrl
     || (resolved && !failed ? resolved : null)
-    || fallback;
+    || (showFallback ? fallback : null);
+
+  if (!usable) return null;
 
   return (
     <img
@@ -165,7 +168,7 @@ export const MedicineImage = ({
           e.currentTarget.src = localUrl;
           return;
         }
-        e.currentTarget.src = fallback;
+        if (showFallback) e.currentTarget.src = fallback;
         setFailed(true);
       }}
     />

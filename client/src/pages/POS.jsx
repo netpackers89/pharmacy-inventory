@@ -3,8 +3,16 @@ import "./POS.css";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Package,
   Pill,
+  BookOpen,
+  ClipboardList,
+  CreditCard,
+  Wallet,
+  BadgePercent,
+  Receipt,
   QrCode,
   Search,
   ShoppingCart,
@@ -16,15 +24,35 @@ import {
   ShieldCheck,
   Calculator,
   MessageSquareText,
-  Lock,
   RefreshCw,
 } from "lucide-react";
 
-import { inventoryAPI, salesAPI, ddiAPI } from "../services/api";
+import { inventoryAPI, medicinesAPI, salesAPI, ddiAPI } from "../services/api";
 import { socket } from "../services/socket";
 import { useToast } from "../context/ToastContext";
 import { EmptyState } from "../components/Feedback";
 import { MedicineImage } from "../components/MedicineImage";
+import { MedicineLearnModal } from "../components/MedicineLearnModal";
+import { MedicinePackagingPrompt } from "../components/MedicinePackagingPrompt";
+import { POSMedicineCalculator } from "./POSMedicineCalculator.jsx";
+import { POSCalculatorModal } from "./POSCalculators.jsx";
+import {
+  administrationRoutesForForm,
+  defaultAdministrationRouteForForm,
+} from "../utils/medicineSetup";
+import {
+  FREQUENCIES,
+  calculateMedicineQuantity,
+  getDispensingKind,
+  getStockSafeSuggestedQuantity,
+  getMissingPackageInfo,
+  getSellingUnitInfo,
+  hasCompleteRegimen,
+  isPackageOnlyMedicine,
+  requiresAdultPatientConfirmation,
+  requiresPrescriptionDispensing,
+  requiresRegimenCalculation,
+} from "./POSDispensing";
 
 /*
   POS WORKFLOW (prescription-type driven — there is NO "RX" button)
@@ -33,9 +61,9 @@ import { MedicineImage } from "../components/MedicineImage";
       -> medicine is identified from REAL inventory data
       -> its stored prescription_type controls the workflow automatically:
            OTC          -> simple quantity + checkout
-           PRESCRIPTION -> dose/frequency/duration/route panel appears,
-                           required single doses are CALCULATED READ-ONLY,
-                           dispensing strips are adjustable
+           PRESCRIPTION -> form-specific dose/frequency/duration panel appears,
+                           calculated requirement and final selling quantity are
+                           shown separately
            CONTROLLED   -> same as prescription + mandatory authorization
                            note enforced by the Express backend at checkout
       -> multi-drug interaction checking runs on every cart change
@@ -47,22 +75,6 @@ import { MedicineImage } from "../components/MedicineImage";
   It only consumes existing inventory records.
 */
 
-const FREQUENCIES = [
-  { code: "QD", label: "QD — Once daily", per_day: 1 },
-  { code: "BID", label: "BID — Twice daily", per_day: 2 },
-  { code: "TID", label: "TID — Three times daily", per_day: 3 },
-  { code: "QID", label: "QID — Four times daily", per_day: 4 },
-  { code: "QOD", label: "QOD — Every other day", per_day: 0.5 },
-  { code: "Q4H", label: "Q4H — Every 4 hours", per_day: 6 },
-  { code: "Q6H", label: "Q6H — Every 6 hours", per_day: 4 },
-  { code: "Q8H", label: "Q8H — Every 8 hours", per_day: 3 },
-  { code: "Q12H", label: "Q12H — Every 12 hours", per_day: 2 },
-  { code: "QW", label: "QW — Once weekly", per_day: 1 / 7 },
-  { code: "BIW", label: "BIW — Twice weekly", per_day: 2 / 7 },
-  { code: "PRN", label: "PRN — As needed", per_day: null },
-  { code: "STAT", label: "STAT — Immediately (single dose)", per_day: null },
-];
-
 const ROUTES = [
   { code: "PO", label: "PO — Oral" },
   { code: "SL", label: "SL — Sublingual" },
@@ -70,7 +82,9 @@ const ROUTES = [
   { code: "IV", label: "IV — Intravenous" },
   { code: "IM", label: "IM — Intramuscular" },
   { code: "SC", label: "SC — Subcutaneous" },
-  { code: "Top", label: "Top — Topical" },
+  { code: "TOP", label: "TOP — Topical" },
+  { code: "OPH", label: "OPH — Ophthalmic" },
+  { code: "OTIC", label: "OTIC — Otic" },
   { code: "OD", label: "OD — Right eye" },
   { code: "OS", label: "OS — Left eye" },
   { code: "OU", label: "OU — Both eyes" },
@@ -88,85 +102,49 @@ const numberOr = (value, fallback) => {
 };
 
 const getFrequency = (code) =>
-  FREQUENCIES.find((frequency) => frequency.code === code) || FREQUENCIES[1];
+  FREQUENCIES.find((frequency) => frequency.code === code) || null;
 
 const getRoute = (code) =>
-  ROUTES.find((route) => route.code === code) || ROUTES[0];
+  ROUTES.find((route) => route.code === code) || null;
 
 const normalizeRxType = (value) => {
-  const type = String(value || "").toUpperCase();
-  if (type === "PRESCRIPTION" || type === "CONTROLLED") return type;
-  return "OTC";
+  const type = String(value || "").trim().toUpperCase();
+  return ["OTC", "PRESCRIPTION", "CONTROLLED"].includes(type) ? type : "MISSING";
 };
 
-/*
- * CLINICAL CALCULATION — the source of truth for REQUIRED single doses.
- * This value is always derived; it can never be typed in by hand.
- *
- * PRICE RULE:
- *   current_price = price of ONE STRIP (from the live FEFO batch).
- *   strip_size    = number of single doses inside one strip.
- */
-const calculateDispensing = (item) => {
-  const dose = Math.max(0, numberOr(item.dose_per_admin, 0));
-  const duration = Math.max(0, numberOr(item.duration_days, 0));
-  const frequency = getFrequency(item.frequency_code);
-
-  const stripSize = Math.max(1, Math.floor(numberOr(item.strip_size, 10)));
-  const stripPrice = Math.max(0, numberOr(item.current_price, 0));
-  const perDosePrice = stripPrice / stripSize;
-
-  let required_units;
-  let formula;
-  if (frequency.per_day === null) {
-    // PRN / STAT — a single administration is the requirement.
-    required_units = Math.max(1, Math.ceil(dose || 1));
-    formula = `${required_units} single dose(s) — ${frequency.code}`;
-  } else {
-    required_units = Math.max(
-      1,
-      Math.ceil(dose * frequency.per_day * duration)
-    );
-    formula = `${dose} single dose(s) × ${frequency.per_day} time(s)/day × ${duration} day(s) = ${required_units} single doses`;
-  }
-
-  const suggested_strips = Math.max(1, Math.ceil(required_units / stripSize));
-
-  return {
-    required_units,
-    suggested_strips,
-    strip_size: stripSize,
-    strip_price: stripPrice,
-    single_unit_price: perDosePrice,
-    formula,
-  };
+const pricePerSellingUnit = (item) => {
+  // Current batch pricing is authoritative; medicine-level prices may be legacy values.
+  const batchBasePrice = numberOr(item.current_price, 0) /
+    Math.max(1, numberOr(item.strip_size, 1));
+  return batchBasePrice * Math.max(1, numberOr(item.stock_units_per_selling_unit, 1));
 };
 
-/* Line totals follow the DISPENSING unit:
-   - PRESCRIPTION/CONTROLLED : strips × strip-price
-   - OTC                     : single doses × (strip-price ÷ strip size) */
 const lineTotalFor = (item) => {
-  const stripPrice = Math.max(0, numberOr(item.current_price, 0));
-  if (item.rx_required) {
-    return numberOr(item.strips, 1) * stripPrice;
-  }
-  const stripSize = Math.max(1, Math.floor(numberOr(item.strip_size, 10)));
-  return numberOr(item.quantity, 0) * (stripPrice / stripSize);
+  return numberOr(item.final_qty, numberOr(item.quantity, 0)) * pricePerSellingUnit(item);
 };
 
 const generateCounseling = (item) => {
   const frequency = getFrequency(item.frequency_code);
   const route = getRoute(item.route_of_admin);
-  const routeName = route.label.split("—")[1]?.trim() || route.label;
+  if (!frequency || !hasCompleteRegimen(item)) return "";
+  const doseUnit = getSellingUnitInfo(item).doseUnitLabel || "unit";
+  const doseText = `${item.dose_per_admin} ${
+    doseUnit === "mL"
+      ? "mL"
+      : `${doseUnit}${Number(item.dose_per_admin) === 1 ? "" : "s"}`
+  }`;
+  const routePhrase = route
+    ? ` via ${route.label.split("—")[1]?.trim() || route.label}`
+    : "";
 
   if (frequency.per_day === null) {
     if (item.frequency_code === "STAT") {
-      return `Take ${item.dose_per_admin} unit(s) immediately via ${routeName}.`;
+      return `Take ${doseText} immediately${routePhrase}.`;
     }
-    return `Take ${item.dose_per_admin} unit(s) as needed via ${routeName}, according to the pharmacist's instructions.`;
+    return `Take ${doseText} as needed${routePhrase}, according to the pharmacist's instructions.`;
   }
 
-  return `Take ${item.dose_per_admin} unit(s) ${frequency.label.split("—")[1]?.trim() || frequency.label} for ${item.duration_days} days via ${routeName}. Follow the prescribed course and do not change the dose without professional advice.`;
+  return `Take ${doseText} ${frequency.label.split("—")[1]?.trim() || frequency.label} for ${item.duration_days} days${routePhrase}. Follow the prescribed course and do not change the dose without professional advice.`;
 };
 
 const normalizeMedicine = (medicine) => ({
@@ -177,7 +155,7 @@ const normalizeMedicine = (medicine) => ({
   strength: medicine.strength || "",
   prescription_type: normalizeRxType(medicine.prescription_type),
   stock_on_hand: numberOr(medicine.stock_on_hand ?? medicine.stock_quantity, 0),
-  // current_price is the price of ONE STRIP from the live batch record.
+  // current_price is the batch package price; strip_size is its base-unit factor.
   current_price: numberOr(
     medicine.current_price ?? medicine.sell_price ?? medicine.price,
     0
@@ -189,14 +167,54 @@ const normalizeMedicine = (medicine) => ({
         medicine.strip_size ??
           medicine.units_per_package ??
           medicine.package_capacity,
-        10
+        1
       )
     )
   ),
   batch_id: medicine.batch_id ?? null,
   batch_number: medicine.batch_number ?? "",
   expiry_date: medicine.expiry_date ?? null,
+  base_unit: medicine.base_unit || "",
+  dosage_form: medicine.dosage_form || "",
+  route: medicine.route || "",
+  image_url: medicine.image_url || null,
+  bottle_size_ml: medicine.bottle_size_ml || null,
+  tube_capacity_g: medicine.tube_capacity_g || null,
+  packaging_verified: medicine.packaging_verified === true || medicine.packaging_verified === "true",
+  batch_packaging_verified: medicine.batch_packaging_verified === true || medicine.batch_packaging_verified === "true",
+  batch_bottle_size_ml: medicine.batch_bottle_size_ml || medicine.bottle_size_ml || null,
+  puff_capacity: medicine.puff_capacity || null,
+  dispense_dose: medicine.dispense_dose || null,
+  dispense_frequency: medicine.dispense_frequency || null,
+  dispense_duration_days: medicine.dispense_duration_days || null,
+  dispense_route: medicine.dispense_route || null,
+  units_per_strip: medicine.units_per_strip || null,
+  strips_per_inner_box: medicine.strips_per_inner_box || null,
+  inner_boxes_per_outer_box: medicine.inner_boxes_per_outer_box || null,
+  allow_open_package: medicine.allow_open_package !== false,
+  sell_price_unit: medicine.sell_price_unit ?? null,
+  sell_price_strip: medicine.sell_price_strip ?? null,
+  sell_price_inner_box: medicine.sell_price_inner_box ?? null,
+  sell_price_outer_box: medicine.sell_price_outer_box ?? null,
+  packaging_unit: medicine.packaging_unit ?? null,
 });
+
+const calculateDispensing = (item) => {
+  return calculateMedicineQuantity(item, {
+  dose: item.dose_per_admin,
+  frequency: item.frequency_code,
+  days: item.duration_days,
+  bottleVolumeMl: item.dispense_bottle_size_ml || item.batch_bottle_size_ml || item.bottle_size_ml,
+  puffCapacity: item.puff_capacity,
+  packageVerified: item.packaging_verified || item.batch_packaging_verified,
+  sellingUnit: item.selling_unit,
+  });
+};
+
+const localDateInputValue = () => {
+  const date = new Date();
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+};
 
 const getCartItemKey = (item) => {
   const medicineId = item?.medicine_id ?? item?.id ?? "unknown";
@@ -236,6 +254,22 @@ export const POS = ({
   const [stockError, setStockError] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [savingMedicineSetup, setSavingMedicineSetup] = useState({});
+  const [openMedicineSetup, setOpenMedicineSetup] = useState({});
+  const [openPrescriptionDetails, setOpenPrescriptionDetails] = useState({});
+  const [paymentDetailsOpen, setPaymentDetailsOpen] = useState(true);
+  const [calculatorCartKey, setCalculatorCartKey] = useState(null);
+  const [showDosageReference, setShowDosageReference] = useState(false);
+  const [selectedDetailMedicineId, setSelectedDetailMedicineId] = useState(null);
+  const [discountInput, setDiscountInput] = useState("0.00");
+  const [additionalChargesInput, setAdditionalChargesInput] = useState("0.00");
+  const [paymentMethod, setPaymentMethod] = useState("CASH");
+  const [paymentType, setPaymentType] = useState("FULL_CASH");
+  const [paidAmountInput, setPaidAmountInput] = useState("0.00");
+  const [cashReceivedInput, setCashReceivedInput] = useState("");
+  const [customerName, setCustomerName] = useState("");
+  const [customerPhone, setCustomerPhone] = useState("");
+  const [dueDate, setDueDate] = useState("");
 
   const [aiWarnings, setAiWarnings] = useState([]);
   const [hasInteractions, setHasInteractions] = useState(false);
@@ -303,7 +337,7 @@ export const POS = ({
             setTimeout(
               () =>
                 toast.warning(
-                  `Price updated: ${item.generic_name} is now ETB ${Number(fresh.current_price).toFixed(2)} / strip. Please review the total.`
+                `Price updated: ${item.generic_name} is now ETB ${pricePerSellingUnit({ ...item, ...fresh }).toFixed(2)} / ${item.selling_unit_label}. Please review the total.`
                 ),
               0
             );
@@ -450,35 +484,56 @@ export const POS = ({
   /* ── CART ACTIONS ─────────────────────────────────────────────────────── */
 
   const buildCartItem = (med) => {
-    const rxRequired = med.prescription_type !== "OTC";
-
+    const rxRequired = requiresPrescriptionDispensing(med.prescription_type);
+    const needsAdultConfirmation = requiresAdultPatientConfirmation(med);
+    const unitInfo = getSellingUnitInfo(med);
     const base = {
       ...med,
       cart_key: getCartItemKey(med),
       rx_required: rxRequired,
-      dose_per_admin: 1,
-      frequency_code: "BID",
-      duration_days: 7,
-      route_of_admin: "PO",
+      dose_per_admin: needsAdultConfirmation ? "" : med.dispense_dose ?? "",
+      frequency_code: needsAdultConfirmation ? "" : med.dispense_frequency || "",
+      duration_days: needsAdultConfirmation ? "" : med.dispense_duration_days ?? "",
+      prescription_date: med.prescription_date || localDateInputValue(),
+      adult_default_regimen: needsAdultConfirmation ? {
+        dose_per_admin: med.dispense_dose ?? "",
+        frequency_code: med.dispense_frequency || "",
+        duration_days: med.dispense_duration_days ?? "",
+      } : null,
+      adult_patient_confirmed: !needsAdultConfirmation,
+      route_of_admin: med.dispense_route || defaultAdministrationRouteForForm(med.dosage_form),
+      selling_unit: unitInfo.sellingUnit,
+      selling_unit_label: unitInfo.sellingUnitLabel,
+      stock_units_per_selling_unit: unitInfo.stockUnitsPerSellingUnit,
     };
-
-    if (!rxRequired) {
-      // OTC — normal dispensing: default 1 strip worth of single doses.
-      return {
-        ...base,
-        quantity: Math.min(med.strip_size, Math.max(1, med.stock_on_hand)),
-        counseling_note: null,
-      };
-    }
-
-    // PRESCRIPTION / CONTROLLED — default clinical course, dispensing
-    // follows the calculation (never fewer strips than required).
     const calculation = calculateDispensing(base);
+    const isKnownClassification = med.prescription_type !== "MISSING";
+    const isManualPackage = isPackageOnlyMedicine(med) || calculation.manualOnly;
+    const stockSafeSuggestedQty = getStockSafeSuggestedQuantity(calculation, med.stock_on_hand);
+    const canDefaultCalculation = rxRequired &&
+      requiresRegimenCalculation(med) &&
+      calculation.ready &&
+      stockSafeSuggestedQty > 0;
+    const defaultQty = !isKnownClassification
+      ? 0
+      : rxRequired
+        ? canDefaultCalculation
+          ? stockSafeSuggestedQty
+          : isManualPackage
+            ? Math.min(1, Math.max(0, Math.floor(med.stock_on_hand / base.stock_units_per_selling_unit)))
+            : 0
+        : Math.min(1, Math.max(0, Math.floor(med.stock_on_hand / base.stock_units_per_selling_unit)));
+    const manualOverride = rxRequired && isManualPackage && defaultQty > 0;
     return {
       ...base,
-      strips: calculation.suggested_strips,
-      quantity: calculation.suggested_strips * calculation.strip_size,
-      counseling_note: generateCounseling(base),
+      final_qty: defaultQty,
+      quantity: defaultQty * base.stock_units_per_selling_unit,
+      calculated_qty: calculation.ready ? calculation.calculatedQty : null,
+      required_qty: calculation.requiredQty || null,
+      is_manual_override: manualOverride,
+      dispense_difference_confirmed: !rxRequired || !calculation.ready ||
+        defaultQty * base.stock_units_per_selling_unit === calculation.requiredQty,
+      counseling_note: rxRequired ? generateCounseling(base) : null,
     };
   };
 
@@ -504,6 +559,10 @@ export const POS = ({
       return;
     }
 
+    if (getMissingPackageInfo(med)) {
+      setOpenMedicineSetup((current) => ({ ...current, [med.medicine_id]: true }));
+    }
+
     setCart((current) => {
       const itemKey = getCartItemKey(med);
       const existingIndex = current.findIndex(
@@ -514,30 +573,28 @@ export const POS = ({
       if (existingIndex >= 0) {
         const updated = [...current];
         const existing = updated[existingIndex];
-        const step = existing.rx_required
-          ? existing.strip_size
-          : 1;
-        const proposedQty = numberOr(existing.quantity, step) + step;
+        const step = Math.max(1, numberOr(existing.stock_units_per_selling_unit, 1));
+        const proposedFinalQty = numberOr(existing.final_qty, 0) + 1;
+        const proposedQty = proposedFinalQty * step;
 
         if (proposedQty > Number(existing.stock_on_hand)) {
           toast.warning(
-            `Only ${existing.stock_on_hand} single doses of ${med.generic_name} are in stock.`
+            `Only ${existing.stock_on_hand} stock unit(s) of ${med.generic_name} are available.`
           );
           return current;
         }
 
-        updated[existingIndex] = {
+        const updatedItem = {
           ...existing,
+          final_qty: proposedFinalQty,
           quantity: proposedQty,
-          strips: existing.rx_required
-            ? Math.floor(proposedQty / existing.strip_size)
-            : existing.strips,
+          is_manual_override: true,
         };
         toast.info(`${med.generic_name} added again.`);
-        return updated;
+        return [updatedItem, ...updated.filter((_, index) => index !== existingIndex)];
       }
 
-      return [...current, buildCartItem(med)];
+      return [buildCartItem(med), ...current];
     });
 
     setSearchQuery("");
@@ -547,75 +604,76 @@ export const POS = ({
     setCart((current) => current.filter((_, i) => i !== index));
   };
 
-  /* OTC quantity stepper — single doses. */
+  /* Quantities are entered in the selected selling unit; stock is in base units. */
   const updateQuantity = (index, value) => {
     const quantity = Math.floor(Number(value));
 
-    if (!Number.isFinite(quantity) || quantity < 1) return;
+    if (!Number.isFinite(quantity) || quantity < 0) return;
 
     setCart((current) => {
       const updated = [...current];
-
-      if (quantity > updated[index].stock_on_hand) {
+      const item = updated[index];
+      const stockUnits = Math.max(1, numberOr(item.stock_units_per_selling_unit, 1));
+      if (quantity * stockUnits > item.stock_on_hand) {
         toast.warning("Quantity cannot exceed available stock.");
         return current;
       }
 
-      updated[index] = { ...updated[index], quantity };
-      return updated;
-    });
-  };
-
-  /* PRESCRIPTION dispensing stepper — WHOLE STRIPS. The calculated
-     required dose stays read-only; only dispensing is adjustable. */
-  const changeStrips = (index, delta) => {
-    setCart((current) => {
-      const updated = [...current];
-      const item = updated[index];
-      if (!item.rx_required) return current;
-
-      const stripSize = Math.max(1, Math.floor(numberOr(item.strip_size, 10)));
-      const maxStrips = Math.max(
-        1,
-        Math.floor(numberOr(item.stock_on_hand, 0) / stripSize)
-      );
-      const nextStrips = Math.min(
-        maxStrips,
-        Math.max(1, numberOr(item.strips, 1) + delta)
-      );
-
-      if (nextStrips === item.strips) {
-        if (delta > 0) {
-          toast.warning(
-            `Only ${item.stock_on_hand} single doses available (${maxStrips} full strip(s)).`
-          );
-        }
-        return current;
-      }
-
+      const calculation = calculateDispensing(item);
       updated[index] = {
-        ...updated[index],
-        strips: nextStrips,
-        quantity: nextStrips * stripSize,
+        ...item,
+        final_qty: quantity,
+        quantity: quantity * stockUnits,
+        is_manual_override: item.rx_required
+          ? quantity * stockUnits !== numberOr(calculation.requiredQty, -1)
+          : false,
+        dispense_difference_confirmed: !item.rx_required || !calculation.ready ||
+          quantity * stockUnits === numberOr(calculation.requiredQty, 0),
       };
       return updated;
     });
   };
 
-  /* Clinical inputs — editing these RE-CALCULATES the required dose and
-     auto-follows with dispensing unless the pharmacist chose it manually. */
+  const changeDispensingQuantity = (index, delta) => {
+    setCart((current) => {
+      const updated = [...current];
+      const item = updated[index];
+      const nextQty = Math.max(0, numberOr(item.final_qty, 0) + delta);
+      const stockUnits = Math.max(1, numberOr(item.stock_units_per_selling_unit, 1));
+      if (nextQty * stockUnits > numberOr(item.stock_on_hand, 0)) {
+        toast.warning(`Only ${item.stock_on_hand} stock unit(s) are available.`);
+        return current;
+      }
+      const calculation = calculateDispensing(item);
+      updated[index] = {
+        ...item,
+        final_qty: nextQty,
+        quantity: nextQty * stockUnits,
+        is_manual_override: item.rx_required
+          ? nextQty * stockUnits !== numberOr(calculation.requiredQty, -1)
+          : false,
+        dispense_difference_confirmed: !item.rx_required || !calculation.ready ||
+          nextQty * stockUnits === numberOr(calculation.requiredQty, 0),
+      };
+      return updated;
+    });
+  };
+
   const updateRx = (index, field, value) => {
     setCart((current) => {
       const updated = [...current];
       const item = { ...updated[index] };
-
-      if (field === "dose_per_admin") {
-        item[field] = Math.max(1, Math.floor(Number(value) || 1));
-      } else if (field === "duration_days") {
-        item[field] =
-          getFrequency(item.frequency_code).per_day === null
-            ? item[field]
-            : Math.max(1, Math.floor(Number(value) || 1));
+      if (field === "dispense_difference_confirmed") {
+        item.dispense_difference_confirmed = value;
+        updated[index] = item;
+        return updated;
+      }
+      if (field === "adult_patient_confirmed") {
+        item.adult_patient_confirmed = value;
+        const regimen = value ? item.adult_default_regimen || {} : {};
+        item.dose_per_admin = regimen.dose_per_admin ?? "";
+        item.frequency_code = regimen.frequency_code || "";
+        item.duration_days = regimen.duration_days ?? "";
       } else {
         item[field] = value;
       }
@@ -625,25 +683,106 @@ export const POS = ({
       }
 
       const calculation = calculateDispensing(item);
-
-      // Dispensing follows the calculation unless adjusted manually.
-      if (!item.strips_manual) {
-        const stripSize = Math.max(
-          1,
-          Math.floor(numberOr(item.strip_size, 10))
-        );
-        const maxStrips = Math.max(
-          1,
-          Math.floor(numberOr(item.stock_on_hand, 0) / stripSize)
-        );
-        const strips = Math.min(maxStrips, calculation.suggested_strips);
-        item.strips = strips;
-        item.quantity = strips * stripSize;
+      item.calculated_qty = calculation.ready ? calculation.calculatedQty : null;
+      item.required_qty = calculation.requiredQty || null;
+      if (!item.is_manual_override) {
+        const suggestedQty = calculation.ready
+          ? numberOr(calculation.suggestedQty, calculation.calculatedQty)
+          : 0;
+        const suggestedStockUnits = suggestedQty * Math.max(1, numberOr(item.stock_units_per_selling_unit, 1));
+        item.final_qty = suggestedStockUnits <= numberOr(item.stock_on_hand, 0) ? suggestedQty : 0;
+        item.quantity = item.final_qty * item.stock_units_per_selling_unit;
       }
+      item.dispense_difference_confirmed = !item.rx_required || !calculation.ready ||
+        numberOr(item.quantity, 0) === numberOr(calculation.requiredQty, 0);
 
       updated[index] = item;
       return updated;
     });
+  };
+
+  const updateSellingUnit = (index, sellingUnit) => {
+    setCart((current) => current.map((item, itemIndex) => {
+      if (itemIndex !== index) return item;
+      const info = getSellingUnitInfo(item);
+      const option = info.packageOptions.find((entry) => entry.sellingUnit === sellingUnit);
+      if (!option) return item;
+      const nextItem = {
+        ...item,
+        selling_unit: option.sellingUnit,
+        selling_unit_label: option.sellingUnitLabel,
+        stock_units_per_selling_unit: option.stockUnitsPerSellingUnit,
+      };
+      const calculation = calculateDispensing(nextItem);
+      const previousBaseQuantity = numberOr(item.quantity, 0);
+      const finalQuantity = item.rx_required
+        ? getStockSafeSuggestedQuantity(calculation, item.stock_on_hand)
+        : previousBaseQuantity % option.stockUnitsPerSellingUnit === 0
+          ? previousBaseQuantity / option.stockUnitsPerSellingUnit
+          : 0;
+      return {
+        ...nextItem,
+        final_qty: finalQuantity,
+        quantity: finalQuantity * option.stockUnitsPerSellingUnit,
+        calculated_qty: calculation.ready ? calculation.calculatedQty : null,
+        required_qty: calculation.requiredQty || null,
+        is_manual_override: false,
+        dispense_difference_confirmed: !item.rx_required || !calculation.ready ||
+          finalQuantity * option.stockUnitsPerSellingUnit === numberOr(calculation.requiredQty, 0),
+      };
+    }));
+  };
+
+  const savePackageInfo = async (item, payload) => {
+    const medicineId = item.medicine_id;
+    setSavingMedicineSetup((current) => ({ ...current, [medicineId]: true }));
+    try {
+      const response = await medicinesAPI.update(medicineId, payload);
+      const saved = { ...item, ...payload, ...(response.data || {}) };
+      const unitInfo = getSellingUnitInfo(saved);
+      setCart((current) => current.map((cartItem) => {
+        if (cartItem.medicine_id !== medicineId) return cartItem;
+        const selectedUnit = unitInfo.packageOptions.find(
+          (option) => option.sellingUnit === cartItem.selling_unit
+        ) || unitInfo;
+        const correctedItem = {
+          ...cartItem,
+          ...saved,
+          selling_unit: selectedUnit.sellingUnit,
+          selling_unit_label: selectedUnit.sellingUnitLabel,
+          stock_units_per_selling_unit: selectedUnit.stockUnitsPerSellingUnit,
+          dispense_bottle_size_ml: saved.bottle_size_ml,
+        };
+        const calculation = calculateDispensing(correctedItem);
+        const canAutoSet = correctedItem.rx_required && !cartItem.is_manual_override &&
+          calculation.ready;
+        const finalQuantity = canAutoSet
+          ? getStockSafeSuggestedQuantity(calculation, correctedItem.stock_on_hand)
+          : numberOr(cartItem.final_qty, 0);
+        return {
+          ...correctedItem,
+          final_qty: finalQuantity,
+          quantity: finalQuantity * selectedUnit.stockUnitsPerSellingUnit,
+          calculated_qty: calculation.ready ? calculation.calculatedQty : null,
+          required_qty: calculation.requiredQty || null,
+          is_manual_override: cartItem.is_manual_override,
+          dispense_difference_confirmed: !correctedItem.rx_required || !calculation.ready ||
+            finalQuantity * selectedUnit.stockUnitsPerSellingUnit === numberOr(calculation.requiredQty, 0),
+        };
+      }));
+      setStockList((current) => current.map((stockItem) =>
+        stockItem.medicine_id === medicineId
+          ? { ...stockItem, ...payload, ...response.data }
+          : stockItem
+      ));
+      setOpenMedicineSetup((current) => ({ ...current, [medicineId]: false }));
+      toast.success("Package information saved to the medicine record.");
+    } catch (error) {
+      toast.error(error.response?.data?.error || "Could not save package information.");
+      throw error;
+    } finally {
+      setSavingMedicineSetup((current) => ({ ...current, [medicineId]: false }));
+    }
   };
 
   const editCounselingNote = (index, text) => {
@@ -660,10 +799,29 @@ export const POS = ({
 
   /* ── TOTALS & VALIDATION ──────────────────────────────────────────────── */
 
-  const calculateTotal = useMemo(
+  const calculateSubtotal = useMemo(
     () => cart.reduce((sum, item) => sum + lineTotalFor(item), 0),
     [cart]
   );
+  const discountAmount = discountInput.trim() === "" ? 0 : Number(discountInput);
+  const additionalCharges = additionalChargesInput.trim() === "" ? 0 : Number(additionalChargesInput);
+  const paymentAmount = paidAmountInput.trim() === "" ? 0 : Number(paidAmountInput);
+  const cashReceived = cashReceivedInput.trim() === "" ? null : Number(cashReceivedInput);
+  const currencyInputValid = (value) => Number.isFinite(value) && value >= 0 && Math.abs(value * 100 - Math.round(value * 100)) < 1e-7;
+  const totalsInputValid = currencyInputValid(discountAmount) && discountAmount <= calculateSubtotal && currencyInputValid(additionalCharges);
+  const calculateTotal = Math.max(0, calculateSubtotal - (Number.isFinite(discountAmount) ? discountAmount : 0) + (Number.isFinite(additionalCharges) ? additionalCharges : 0));
+  const changeDue = paymentType === "FULL_CASH" && paymentMethod === "CASH" && cashReceived !== null && Number.isFinite(cashReceived)
+    ? Math.max(0, cashReceived - calculateTotal)
+    : 0;
+  const paymentInputsValid = totalsInputValid && (paymentType === "FULL_CASH"
+    ? cashReceived === null || (currencyInputValid(cashReceived) && cashReceived >= calculateTotal)
+    : currencyInputValid(paymentAmount) && paymentAmount <= calculateTotal &&
+      (paymentAmount === calculateTotal || (Boolean(dueDate) && Boolean(customerName.trim()))));
+  const paymentValidationMessage = !totalsInputValid
+    ? "Discount and additional charges must be valid amounts; discount cannot exceed subtotal."
+    : paymentType === "FULL_CASH" && !paymentInputsValid
+      ? "Cash received must be at least the grand total."
+      : "For a credit balance, enter a valid paid amount, customer name, and due date.";
 
   const selectedItemCount = cart.length;
 
@@ -680,7 +838,19 @@ export const POS = ({
   const stockProblems = useMemo(
     () =>
       cart.filter(
-        (item) => numberOr(item.quantity, 0) > numberOr(item.stock_on_hand, 0)
+        (item) => {
+          const calculation = calculateDispensing(item);
+          return item.prescription_type === "MISSING" ||
+            (requiresAdultPatientConfirmation(item) && !item.adult_patient_confirmed && !hasCompleteRegimen(item)) ||
+            pricePerSellingUnit(item) <= 0 ||
+            numberOr(item.final_qty, 0) < 1 ||
+            numberOr(item.quantity, 0) > numberOr(item.stock_on_hand, 0) ||
+            (item.rx_required && calculation.ready &&
+              numberOr(item.quantity, 0) !== numberOr(calculation.requiredQty, 0) &&
+              !item.dispense_difference_confirmed) ||
+            (item.rx_required && requiresRegimenCalculation(item) &&
+              !calculation.ready && !item.is_manual_override);
+        }
       ),
     [cart]
   );
@@ -692,7 +862,12 @@ export const POS = ({
     }
 
     if (stockProblems.length) {
-      toast.error("One or more medicines exceed available stock.");
+      toast.error("Complete required prescription, price, quantity, and stock checks before checkout.");
+      return;
+    }
+
+    if (!paymentInputsValid) {
+      toast.warning(paymentValidationMessage);
       return;
     }
 
@@ -735,8 +910,8 @@ export const POS = ({
         strength: item.strength,
         rx_type: item.prescription_type,
         dispense_units: numberOr(item.quantity, 0),
-        strips: item.rx_required ? item.strips : null,
-        strip_size: item.rx_required ? item.strip_size : null,
+        selling_qty: numberOr(item.final_qty, 0),
+        selling_unit_label: item.selling_unit_label,
         counseling_note: item.rx_required ? item.counseling_note : null,
       })),
     };
@@ -745,34 +920,38 @@ export const POS = ({
       const payload = {
         // NOTE: no user_id — identity comes from the authenticated token.
         operation_id,
-        payment_method: "CASH",
+        payment_method: paymentMethod,
+        payment_type: paymentType,
+        discount: discountAmount,
+        tax: additionalCharges,
+        paid_amount: paymentType === "FULL_CASH" ? calculateTotal : paymentAmount,
+        cash_received: paymentMethod === "CASH" && paymentType === "FULL_CASH"
+          ? cashReceived ?? calculateTotal
+          : null,
+        customer_name: customerName.trim() || null,
+        customer_phone: customerPhone.trim() || null,
+        due_date: paymentType === "CREDIT" ? dueDate || null : null,
         override_reason: overrideReason.trim() || null,
 
         items: cart.map((item) => {
           const calculation = calculateDispensing(item);
-          const stripSize = Math.max(
-            1,
-            Math.floor(numberOr(item.strip_size, 10))
-          );
 
           return {
             medicine_id: item.medicine_id,
             batch_id: item.batch_id || null,
-            // Inventory stock is counted as SINGLE doses.
+            package_qty: numberOr(item.final_qty, 0),
+            dispensing_unit: item.selling_unit,
+            // The server validates/deducts base stock units using its own packaging data.
             quantity: numberOr(item.quantity, 0),
-            strip_size: stripSize,
-            strip_quantity: item.rx_required ? item.strips : null,
-
-            required_units: item.rx_required
-              ? calculation.required_units
-              : null,
-            dispense_units: numberOr(item.quantity, 0),
-
+            required_qty: item.rx_required ? calculation.requiredQty || null : null,
             dose_per_admin: item.rx_required ? item.dose_per_admin : null,
             frequency_code: item.rx_required ? item.frequency_code : null,
             duration_days: item.rx_required ? item.duration_days : null,
             route_of_admin: item.rx_required ? item.route_of_admin : null,
+            prescription_date: item.rx_required ? item.prescription_date : null,
             counseling_note: item.rx_required ? item.counseling_note : null,
+            bottle_size_ml: item.dispense_bottle_size_ml || item.batch_bottle_size_ml || item.bottle_size_ml || null,
+            is_manual_override: Boolean(item.is_manual_override),
           };
         }),
       };
@@ -795,6 +974,15 @@ export const POS = ({
         items: saleSnapshot.items,
       });
       setShowPrintPrompt(true);
+      setDiscountInput("0.00");
+      setAdditionalChargesInput("0.00");
+      setPaidAmountInput("0.00");
+      setCashReceivedInput("");
+      setPaymentType("FULL_CASH");
+      setPaymentMethod("CASH");
+      setCustomerName("");
+      setCustomerPhone("");
+      setDueDate("");
 
       // A NEW checkout after this success must be a NEW operation.
       operationIdRef.current = null;
@@ -829,11 +1017,7 @@ export const POS = ({
         <td style="padding:8px 0">
           <strong>${i + 1}. ${escapeHtml(it.name)}</strong>
           <div style="font-size:12px;color:#666">${escapeHtml(it.strength || "")}${it.rx_type !== "OTC" ? ` · ${escapeHtml(it.rx_type)}` : ""}</div>
-          ${
-            it.strips
-              ? `<div style="font-size:12px;color:#333">${it.strips} strip(s) × ${it.strip_size} = ${it.dispense_units} single doses</div>`
-              : `<div style="font-size:12px;color:#333">${it.dispense_units} single dose(s)</div>`
-          }
+          <div style="font-size:12px;color:#333">${it.selling_qty} ${escapeHtml(it.selling_unit_label || "unit")}(s) — ${it.dispense_units} stock unit(s)</div>
         </td>
       </tr>
       ${
@@ -865,25 +1049,67 @@ export const POS = ({
 
     return stockList
       .filter((medicine) => {
-        return (
-          medicine.generic_name.toLowerCase().includes(query) ||
-          medicine.brand_name.toLowerCase().includes(query) ||
-          medicine.strength.toLowerCase().includes(query) ||
-          medicine.batch_number.toLowerCase().includes(query)
-        );
+        const searchableValues = [
+          medicine.generic_name,
+          medicine.brand_name,
+          medicine.strength,
+          medicine.dosage_form,
+          medicine.batch_number,
+          medicine.barcode,
+          medicine.qr_code,
+          ...(Array.isArray(medicine.barcodes) ? medicine.barcodes : []),
+        ];
+        return searchableValues.some((value) => String(value || "").toLowerCase().includes(query));
       })
       .slice(0, 20);
   }, [searchQuery, stockList]);
 
   const checkoutBlocked =
-    cart.length === 0 || aiLoading || stockProblems.length > 0;
+    cart.length === 0 || aiLoading || stockProblems.length > 0 || !paymentInputsValid;
+  const calculatorMedicine = cart.find((item) =>
+    (item.cart_key || getCartItemKey(item)) === calculatorCartKey
+  );
+
+  const applyCalculatedQuantity = (quantity, sellingOption) => {
+    const item = cart.find((cartItem) =>
+      (cartItem.cart_key || getCartItemKey(cartItem)) === calculatorCartKey
+    );
+    if (!item || !Number.isInteger(quantity) || quantity <= 0) return;
+    const unitsPerSellingUnit = Math.max(1, Number(sellingOption?.stockUnitsPerSellingUnit) || 1);
+    const stockDeduction = quantity * unitsPerSellingUnit;
+    if (stockDeduction > numberOr(item.stock_on_hand, 0)) {
+      toast.warning(`Only ${item.stock_on_hand} stock unit(s) are available for this calculation.`);
+      return;
+    }
+
+    setCart((current) => current.map((cartItem) => {
+      if ((cartItem.cart_key || getCartItemKey(cartItem)) !== calculatorCartKey) return cartItem;
+      const calculation = calculateDispensing(cartItem);
+      return {
+        ...cartItem,
+        selling_unit: sellingOption?.sellingUnit || cartItem.selling_unit,
+        selling_unit_label: sellingOption?.sellingUnitLabel || cartItem.selling_unit_label,
+        stock_units_per_selling_unit: unitsPerSellingUnit,
+        final_qty: quantity,
+        quantity: stockDeduction,
+        required_qty: null,
+        is_manual_override: true,
+        dispense_difference_confirmed: !cartItem.rx_required || !calculation.ready ||
+          stockDeduction === numberOr(calculation.requiredQty, 0),
+      };
+    }));
+    setCalculatorCartKey(null);
+    toast.success("Calculated quantity applied to the cart. Verify it before checkout.");
+  };
 
   const badgeClass = (type) =>
     type === "CONTROLLED"
       ? "rx-badge controlled"
       : type === "PRESCRIPTION"
         ? "rx-badge prescription"
-        : "rx-badge otc";
+        : type === "OTC"
+          ? "rx-badge otc"
+          : "rx-badge missing";
 
   /* ════════════════════════ RENDER ════════════════════════ */
 
@@ -892,33 +1118,39 @@ export const POS = ({
       <div className="page-header">
         <div className="page-title-group">
           <h1>Point of Sale</h1>
-          <p>
-            Scan or search a medicine — OTC, prescription and controlled
-            workflows apply automatically.
-          </p>
+          <p>NET-PHARMA · Pharmacy sales</p>
         </div>
-        <div className="pos-sync-state" title={lastUpdated ? `Last updated ${lastUpdated.toLocaleTimeString()}` : undefined}>
-          {stockLoading ? (
-            <>
-              <RefreshCw size={13} className="spin" /> Updating stock…
-            </>
-          ) : stockError ? (
-            <button
-              type="button"
-              className="pos-retry-btn"
-              onClick={() => refreshStock()}
-            >
-              <RefreshCw size={13} /> Unable to refresh stock — Retry
-            </button>
-          ) : (
-            lastUpdated && <>Live · {lastUpdated.toLocaleTimeString()}</>
-          )}
+        <div className="pos-header-actions">
+          <button type="button" className="pos-reference-btn" onClick={() => setShowDosageReference(true)} title="Open pediatric dosing reference">
+            <BookOpen size={15} /><span>Pediatric reference</span>
+          </button>
+          <div className="pos-sync-state" title={lastUpdated ? `Last updated ${lastUpdated.toLocaleTimeString()}` : undefined}>
+            {stockLoading ? (
+              <>
+                <RefreshCw size={13} className="spin" /> Updating stock…
+              </>
+            ) : stockError ? (
+              <button
+                type="button"
+                className="pos-retry-btn"
+                onClick={() => refreshStock()}
+              >
+                <RefreshCw size={13} /> Unable to refresh stock — Retry
+              </button>
+            ) : (
+              lastUpdated && <>Live · {lastUpdated.toLocaleTimeString()}</>
+            )}
+          </div>
         </div>
       </div>
 
       <div className="pos-layout">
         {/* ══ LEFT · SEARCH + CART ══ */}
         <section className="pos-main-card">
+          <div className="pos-search-meta">
+            <span>Find medicine</span>
+            <span className="pos-selected-count"><Pill size={13} /> {selectedItemCount} selected</span>
+          </div>
           <div className="pos-scan-and-search">
             <div className="smart-search-input-wrap pos-search-wrap">
               <Search size={17} />
@@ -927,7 +1159,7 @@ export const POS = ({
                 placeholder={
                   stockError
                     ? "Inventory unavailable — press Retry to reconnect"
-                    : "Search generic, brand, strength or batch…"
+                    : "Search name, brand, strength, barcode or batch…"
                 }
                 disabled={stockLoading || stockError}
                 value={searchQuery}
@@ -937,37 +1169,41 @@ export const POS = ({
 
               {searchResults.length > 0 && (
                 <div className="pos-results fade-in" role="listbox">
-                  {searchResults.map((medicine) => (
-                    <button
-                      type="button"
-                      key={`${medicine.medicine_id}-${medicine.batch_id || "stock"}`}
-                      role="option"
-                      aria-selected="false"
-                      onClick={() => addToCart(medicine)}
-                      className="pos-result-item"
-                    >
-                      <span className="pos-result-thumb" aria-hidden="true">
-                        <MedicineImage className="medicine-image" src={medicine.image_url} alt={medicine.generic_name} />
-                      </span>
-                      <span className="pos-result-name">
-                        <strong>
-                          {medicine.generic_name}
-                          {medicine.brand_name ? ` (${medicine.brand_name})` : ""}
-                        </strong>
-                        <small>
-                          {medicine.strength || "No strength"} · Stock:{" "}
-                          {medicine.stock_on_hand}
-                          {medicine.batch_number ? ` · Batch ${medicine.batch_number}` : ""}
-                        </small>
-                      </span>
-                      <span className={`pos-result-type ${badgeClass(medicine.prescription_type)}`}>
-                        {medicine.prescription_type}
-                      </span>
-                      <strong className="pos-result-price">
-                        ETB {medicine.current_price.toFixed(2)} / strip
-                      </strong>
-                    </button>
-                  ))}
+                  {searchResults.map((medicine) => {
+                    const unitInfo = getSellingUnitInfo(medicine);
+                    const stockQuantity = numberOr(medicine.stock_on_hand, 0);
+                    const outOfStock = stockQuantity <= 0;
+                    const hasDistinctBrand = medicine.brand_name &&
+                      medicine.brand_name.toLowerCase() !== medicine.generic_name.toLowerCase();
+                    return (
+                      <button
+                        type="button"
+                        key={`${medicine.medicine_id}-${medicine.batch_id || "stock"}`}
+                        role="option"
+                        aria-selected="false"
+                        aria-disabled={outOfStock}
+                        disabled={outOfStock}
+                        onClick={() => addToCart(medicine)}
+                        className={`pos-result-item${outOfStock ? " is-out-of-stock" : ""}`}
+                      >
+                        <span className="pos-result-name">
+                          <strong>{hasDistinctBrand ? medicine.brand_name : medicine.generic_name}</strong>
+                          {hasDistinctBrand && <small className="pos-result-generic">{medicine.generic_name}</small>}
+                          <small>
+                            {[medicine.strength, medicine.dosage_form]
+                              .filter(Boolean)
+                              .join(" · ") || "Medicine details incomplete"}
+                          </small>
+                          {medicine.batch_number && (
+                            <small>Batch {medicine.batch_number}</small>
+                          )}
+                        </span>
+                        <span className={`pos-result-stock${outOfStock ? " is-out-of-stock" : ""}`}>
+                          {outOfStock ? "Out of stock" : `${stockQuantity} ${medicine.base_unit || unitInfo.sellingUnitLabel} in hand`}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 
@@ -981,22 +1217,12 @@ export const POS = ({
             </div>
 
             {onOpenBarcodeScanner && (
-              <button className="btn-scan" type="button" onClick={onOpenBarcodeScanner}>
+              <button className="btn-scan pos-scan-button" type="button" onClick={onOpenBarcodeScanner} aria-label="Scan medicine barcode or QR code" title="Scan barcode or QR code">
                 <QrCode size={18} />
                 <span className="hide-sm">Scan Medicine</span>
               </button>
             )}
           </div>
-
-          {cart.length > 0 && (
-            <div className="pos-cart-hint">
-              <Pill size={17} />
-              <strong>{selectedItemCount} medicine(s) selected</strong>
-              <span className="pos-hint-text">
-                Scan another medicine to add it to this sale — existing items stay.
-              </span>
-            </div>
-          )}
 
           {/* ── ITEM CARDS (auto workflow per prescription type) ── */}
           <div className="pos-items">
@@ -1019,42 +1245,48 @@ export const POS = ({
             {cart.map((item, index) => {
               const calculation = calculateDispensing(item);
               const lineTotal = lineTotalFor(item);
-              const stripSize = calculation.strip_size;
-              const maxStrips = Math.max(
-                1,
-                Math.floor(numberOr(item.stock_on_hand, 0) / stripSize)
-              );
+              const unitInfo = getSellingUnitInfo(item);
+              const stockUnitsPerSellUnit = Math.max(1, numberOr(item.stock_units_per_selling_unit, 1));
+              const maxSellQty = Math.floor(numberOr(item.stock_on_hand, 0) / stockUnitsPerSellUnit);
               const itemKey = item.cart_key || getCartItemKey(item);
               const isJustAdded = Boolean(justAddedKey) && justAddedKey === itemKey;
-              const unitPrice = numberOr(item.current_price, 0) / stripSize;
+              const unitPrice = pricePerSellingUnit(item);
               const expiryDays = item.expiry_date
                 ? Math.ceil((new Date(item.expiry_date) - new Date()) / 86400000)
                 : null;
               const expiryTone =
                 expiryDays === null ? "" : expiryDays < 0 ? " danger" : expiryDays <= 90 ? " warn" : "";
+              const missingPackageInfo = getMissingPackageInfo(item);
 
               return (
                 <article
                   key={itemKey}
                   className={`pos-item-card${isJustAdded ? " is-new" : ""}`}
                 >
-                  {/* header — full identity of the medicine being dispensed */}
                   <header className="pos-item-head">
-                    <span className="pos-item-thumb" aria-hidden="true">
-                      <MedicineImage className="medicine-image" src={item.image_url} alt={item.generic_name} />
-                    </span>
+                    <button
+                      type="button"
+                      className="pos-item-thumb pos-item-detail-trigger"
+                      onClick={() => setSelectedDetailMedicineId(item.medicine_id)}
+                      aria-label={`View details for ${item.brand_name || item.generic_name}`}
+                    >
+                      <MedicineImage className="medicine-image" src={item.image_url} alt="" />
+                    </button>
                     <div className="pos-item-title">
                       {isJustAdded && (
                         <span className="pos-just-added">
                           <Sparkles size={12} /> Just added to this sale
                         </span>
                       )}
-                      <strong>
-                        {item.generic_name}
-                        {item.brand_name ? ` — ${item.brand_name}` : ""}
-                      </strong>
+                      <button
+                        type="button"
+                        className="pos-item-name-link"
+                        onClick={() => setSelectedDetailMedicineId(item.medicine_id)}
+                      >
+                        {item.brand_name || item.generic_name}
+                      </button>
                       <span className="muted-line">
-                        {[item.strength, item.dosage_form, item.prescription_type]
+                        {[item.generic_name, item.strength, item.dosage_form]
                           .filter(Boolean)
                           .join(" · ") || "—"}
                       </span>
@@ -1069,18 +1301,42 @@ export const POS = ({
                             <CalendarClock size={12} /> Exp {String(item.expiry_date).slice(0, 10)}
                           </span>
                         ) : null}
-                        <span className="pos-ident-chip">
-                          <Boxes size={12} /> Stock {numberOr(item.stock_on_hand, 0)}
-                        </span>
-                        <span className="pos-ident-chip price">
-                          ETB {unitPrice.toFixed(2)} / dose
-                        </span>
                       </span>
                     </div>
                     <div className="pos-item-head-right">
-                      <span className={badgeClass(item.prescription_type)}>
-                        {item.prescription_type}
-                      </span>
+                      <div className="pos-item-price-stock">
+                        <strong>ETB {unitPrice.toFixed(2)} <small>/ {item.selling_unit_label}</small></strong>
+                        <span className={`pos-stock-pill${numberOr(item.stock_on_hand, 0) <= 0 ? " is-empty" : ""}`}>
+                          <Boxes size={12} /> {numberOr(item.stock_on_hand, 0)} in stock
+                        </span>
+                      </div>
+                      <div className="pos-item-head-actions">
+                        <span className={badgeClass(item.prescription_type)}>{item.prescription_type}</span>
+                      {item.rx_required && (
+                        <button
+                          type="button"
+                          className={`pos-rx-toggle${openPrescriptionDetails[item.cart_key] ? " active" : ""}`}
+                          onClick={() => setOpenPrescriptionDetails((current) => ({
+                            ...current,
+                            [item.cart_key]: !current[item.cart_key],
+                          }))}
+                          aria-expanded={Boolean(openPrescriptionDetails[item.cart_key])}
+                          aria-label={`${openPrescriptionDetails[item.cart_key] ? "Hide" : "Show"} prescription details for ${item.generic_name}`}
+                        >
+                          <ClipboardList size={14} />
+                          <span>{item.dose_per_admin || "Dose"} {unitInfo.doseUnitLabel} · {getFrequency(item.frequency_code)?.label.split("—")[1]?.trim() || item.frequency_code || "Frequency"}{item.duration_days ? ` · ${item.duration_days}d` : ""}</span>
+                          {openPrescriptionDetails[item.cart_key] ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => setCalculatorCartKey(itemKey)}
+                        aria-label={`Open pharmacy calculator for ${item.generic_name}`}
+                        title="Dosage and quantity calculator"
+                      >
+                        <Calculator size={15} />
+                      </button>
                       <button
                         type="button"
                         className="icon-btn remove"
@@ -1089,69 +1345,63 @@ export const POS = ({
                       >
                         <Trash2 size={15} />
                       </button>
+                      </div>
                     </div>
                   </header>
 
-                  {!item.rx_required ? (
-                    /* ── OTC: simple quantity control ── */
-                    <div className="pos-item-body otc">
-                      <div className="otc-row">
-                        <label className="otc-qty-label">
-                          Quantity (single doses)
-                          <div className="stepper">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                numberOr(item.quantity, 1) > 1 &&
-                                updateQuantity(index, numberOr(item.quantity, 1) - 1)
-                              }
-                              aria-label="Decrease quantity"
-                            >
-                              −
-                            </button>
-                            <input
-                              type="number"
-                              min="1"
-                              max={item.stock_on_hand}
-                              value={item.quantity}
-                              onChange={(event) =>
-                                updateQuantity(index, event.target.value)
-                              }
-                              aria-label={`Quantity for ${item.generic_name}`}
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateQuantity(index, numberOr(item.quantity, 1) + 1)
-                              }
-                              aria-label="Increase quantity"
-                            >
-                              +
-                            </button>
-                          </div>
-                        </label>
+                  {missingPackageInfo && openMedicineSetup[item.medicine_id] && (
+                    <MedicinePackagingPrompt
+                      medicine={item}
+                      saving={Boolean(savingMedicineSetup[item.medicine_id])}
+                      onSave={(payload) => savePackageInfo(item, payload)}
+                    />
+                  )}
+                  {missingPackageInfo && !openMedicineSetup[item.medicine_id] && (
+                    <button
+                      type="button"
+                      className="pos-package-info-trigger"
+                      onClick={() => setOpenMedicineSetup((current) => ({ ...current, [item.medicine_id]: true }))}
+                    >
+                      Package information missing · Add once
+                    </button>
+                  )}
 
-                        <div className="otc-pricing">
-                          <span>
-                            ETB{" "}
-                            {(numberOr(item.current_price, 0) / stripSize).toFixed(2)} /
-                            dose
-                          </span>
-                          <small>Stock: {item.stock_on_hand}</small>
-                        </div>
-                      </div>
+                  {item.prescription_type === "MISSING" && (
+                    <div className="pos-prescription-manual-note">
+                      <strong>Prescription classification is missing.</strong>
+                      <span>Correct the medicine record to OTC, PRESCRIPTION, or CONTROLLED before checkout.</span>
                     </div>
-                  ) : (
-                    /* ── PRESCRIPTION / CONTROLLED: automatic workflow ── */
+                  )}
+                  {!openPrescriptionDetails[item.cart_key] ? null : (
                     <>
                       <section className="pos-item-section">
-                        <h4>Prescription</h4>
+                        <h4><ClipboardList size={14} /> Prescription details</h4>
+                        {requiresAdultPatientConfirmation(item) && (
+                          <label className="rx-adult-confirm">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(item.adult_patient_confirmed)}
+                              onChange={(event) => updateRx(index, "adult_patient_confirmed", event.target.checked)}
+                            />
+                            Adult patient confirmed · use saved defaults
+                          </label>
+                        )}
+                        {calculation.formula && <p className="pos-rx-formula">{calculation.formula}</p>}
                         <div className="rx-grid">
                           <label className="rx-field">
-                            Dose
+                            Prescription date
+                            <input
+                              type="date"
+                              value={item.prescription_date || ""}
+                              onChange={(event) => updateRx(index, "prescription_date", event.target.value)}
+                            />
+                          </label>
+                          <label className="rx-field">
+                            Dose ({calculation.unit || unitInfo.doseUnitLabel})
                             <input
                               type="number"
-                              min="1"
+                              min="0"
+                              step="any"
                               value={item.dose_per_admin}
                               onChange={(event) =>
                                 updateRx(index, "dose_per_admin", event.target.value)
@@ -1167,9 +1417,10 @@ export const POS = ({
                                 updateRx(index, "frequency_code", event.target.value)
                               }
                             >
+                              <option value="">Select prescribed frequency</option>
                               {FREQUENCIES.map((frequency) => (
                                 <option key={frequency.code} value={frequency.code}>
-                                  {frequency.code}
+                                  {frequency.label}
                                 </option>
                               ))}
                             </select>
@@ -1179,10 +1430,10 @@ export const POS = ({
                             Duration (days)
                             <input
                               type="number"
-                              min="1"
+                              min="0"
                               value={item.duration_days}
                               disabled={
-                                getFrequency(item.frequency_code).per_day === null
+                                getFrequency(item.frequency_code)?.per_day === null
                               }
                               onChange={(event) =>
                                 updateRx(index, "duration_days", event.target.value)
@@ -1198,69 +1449,17 @@ export const POS = ({
                                 updateRx(index, "route_of_admin", event.target.value)
                               }
                             >
-                              {ROUTES.map((route) => (
+                              <option value="">Select route</option>
+                              {ROUTES.filter((route) => {
+                                const allowed = administrationRoutesForForm(item.dosage_form);
+                                return !allowed || allowed.includes(route.code);
+                              }).map((route) => (
                                 <option key={route.code} value={route.code}>
-                                  {route.code}
+                                  {route.label}
                                 </option>
                               ))}
                             </select>
                           </label>
-                        </div>
-                      </section>
-
-                      <section className="pos-item-section calc">
-                        <h4>
-                          <Calculator size={14} /> Calculation
-                        </h4>
-
-                        <div className="rx-formula">{calculation.formula}</div>
-
-                        <div className="calc-grid">
-                          <div className="calc-box required">
-                            <span>
-                              Required dose <Lock size={11} aria-label="read-only" />
-                            </span>
-                            <strong>{calculation.required_units} single doses</strong>
-                            <small>calculated automatically — read-only</small>
-                          </div>
-
-                          <div className="calc-box">
-                            <span>Strip size</span>
-                            <strong>{stripSize} single doses</strong>
-                            <small>ETB {calculation.strip_price.toFixed(2)} / strip</small>
-                          </div>
-
-                          <div className="calc-box dispensing">
-                            <span>Dispensing</span>
-                            <div className="stepper compact">
-                              <button
-                                type="button"
-                                onClick={() => changeStrips(index, -1)}
-                                disabled={numberOr(item.strips, 1) <= 1}
-                                aria-label="Decrease strips"
-                              >
-                                −
-                              </button>
-                              <strong>{numberOr(item.strips, 1)} strip(s)</strong>
-                              <button
-                                type="button"
-                                onClick={() => changeStrips(index, 1)}
-                                disabled={numberOr(item.strips, 1) >= maxStrips}
-                                aria-label="Increase strips"
-                              >
-                                +
-                              </button>
-                            </div>
-                            <small>
-                              Actual: {numberOr(item.quantity, 0)} single doses · adjustable
-                            </small>
-                          </div>
-                        </div>
-
-                        <div className="calc-price">
-                          Price: {numberOr(item.strips, 1)} strip(s) × ETB{" "}
-                          {calculation.strip_price.toFixed(2)} = ETB{" "}
-                          {lineTotal.toFixed(2)}
                         </div>
                       </section>
 
@@ -1280,10 +1479,129 @@ export const POS = ({
                     </>
                   )}
 
-                  <footer className="pos-item-foot">
-                    <span>Line total</span>
-                    <strong>ETB {lineTotal.toFixed(2)}</strong>
-                  </footer>
+                  <section className="pos-item-section pos-dispensing-final">
+                    {item.rx_required && calculation.ready && (
+                      <div className="pos-dispensing-summary" role="status">
+                        <div className="pos-dispensing-summary__quantities">
+                          <span>Calculated requirement</span>
+                          <strong>{calculation.totalMl ? `${calculation.totalMl} mL` : `${calculation.requiredQty} ${calculation.baseUnitLabel}`}</strong>
+                          <span>Actual supplied</span>
+                          <strong>{numberOr(item.final_qty, 0) * numberOr(item.stock_units_per_selling_unit, 1)} {calculation.baseUnitLabel}</strong>
+                        </div>
+                        <small>
+                          {numberOr(item.final_qty, 0)} {item.selling_unit_label}{numberOr(item.final_qty, 0) === 1 ? "" : "s"} · ETB {lineTotal.toFixed(2)}
+                        </small>
+                        {calculation.mixedPackagePlan && (
+                          <small>
+                            Package equivalent: {calculation.mixedPackagePlan.packageQty > 0
+                              ? `${calculation.mixedPackagePlan.packageQty} ${calculation.mixedPackagePlan.packageLabel}(s) + `
+                              : ""}{calculation.mixedPackagePlan.looseQty} {calculation.mixedPackagePlan.looseLabel}
+                            {calculation.mixedPackagePlan.looseQty === 1 ? "" : "s"}
+                          </small>
+                        )}
+                        {numberOr(item.stock_on_hand, 0) < numberOr(calculation.requiredQty, 0) ? (
+                          <strong className="pos-dispensing-summary__status insufficient">Insufficient stock</strong>
+                        ) : numberOr(item.final_qty, 0) * numberOr(item.stock_units_per_selling_unit, 1) === numberOr(calculation.requiredQty, 0) ? (
+                          <strong className="pos-dispensing-summary__status">Dispensed quantity matches requirement</strong>
+                        ) : numberOr(item.final_qty, 0) * numberOr(item.stock_units_per_selling_unit, 1) < numberOr(calculation.requiredQty, 0) ? (
+                          <strong className="pos-dispensing-summary__status review">
+                            {numberOr(calculation.requiredQty, 0) - numberOr(item.final_qty, 0) * numberOr(item.stock_units_per_selling_unit, 1)} {calculation.baseUnitLabel} short · confirm actual quantity
+                          </strong>
+                        ) : (
+                          <strong className="pos-dispensing-summary__status review">
+                            {numberOr(item.final_qty, 0) * numberOr(item.stock_units_per_selling_unit, 1) - numberOr(calculation.requiredQty, 0)} {calculation.baseUnitLabel} extra · confirm actual quantity
+                          </strong>
+                        )}
+                        {numberOr(item.final_qty, 0) * numberOr(item.stock_units_per_selling_unit, 1) !== numberOr(calculation.requiredQty, 0) && (
+                          <label className="pos-dispensing-summary__confirm">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(item.dispense_difference_confirmed)}
+                              onChange={(event) => updateRx(index, "dispense_difference_confirmed", event.target.checked)}
+                            />
+                            Confirm this actual quantity before checkout
+                          </label>
+                        )}
+                      </div>
+                    )}
+                    {item.rx_required && !calculation.ready && (calculation.manualOnly || calculation.needsBottleConfig || calculation.needsPackageConfig || calculation.metadataMissing) && (
+                      <p className="pos-dispensing-summary__status review">Dose or package information needs review before calculating.</p>
+                    )}
+                    {unitInfo.packageOptions.length > 1 && (
+                      <label className="rx-field pos-package-select">
+                        Selling package
+                        <select
+                          value={item.selling_unit}
+                          onChange={(event) => updateSellingUnit(index, event.target.value)}
+                        >
+                          {unitInfo.packageOptions.map((option) => (
+                            <option key={option.sellingUnit} value={option.sellingUnit}>
+                              {option.sellingUnitLabel} ({option.stockUnitsPerSellingUnit} {unitInfo.baseUnitLabel})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <label className="otc-qty-label">
+                      Quantity · {item.selling_unit_label}
+                      <div className="stepper">
+                        <button
+                          type="button"
+                          onClick={() => changeDispensingQuantity(index, -1)}
+                          disabled={numberOr(item.final_qty, 0) <= 0}
+                          aria-label={`Decrease ${item.generic_name} quantity`}
+                        >
+                          −
+                        </button>
+                        <input
+                          type="number"
+                          min="0"
+                          max={maxSellQty}
+                          value={item.final_qty}
+                          onChange={(event) => updateQuantity(index, event.target.value)}
+                          aria-label={`Final dispensing quantity for ${item.generic_name}`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => changeDispensingQuantity(index, 1)}
+                          disabled={numberOr(item.final_qty, 0) >= maxSellQty}
+                          aria-label={`Increase ${item.generic_name} quantity`}
+                        >
+                          +
+                        </button>
+                      </div>
+                    </label>
+                    {unitInfo.packageOptions.length > 1 && (
+                      <div className="pos-quick-sell-options" aria-label="Quick-sell package options">
+                        {unitInfo.packageOptions.flatMap((option) => [1, 2].map((packageQty) => (
+                          <button
+                            type="button"
+                            key={`${option.sellingUnit}-${packageQty}`}
+                            className={item.selling_unit === option.sellingUnit && Number(item.final_qty) === packageQty ? "selected" : ""}
+                            onClick={() => {
+                              updateSellingUnit(index, option.sellingUnit);
+                              updateQuantity(index, String(packageQty));
+                            }}
+                            title={`${packageQty} ${option.sellingUnitLabel}${packageQty === 1 ? "" : "s"} = ${packageQty * option.stockUnitsPerSellingUnit} ${unitInfo.baseUnitLabel}`}
+                          >
+                            {packageQty} {option.sellingUnitLabel}{packageQty === 1 ? "" : "s"}
+                          </button>
+                        )))}
+                      </div>
+                    )}
+                    <div className="pos-line-pricing">
+                      <span>{numberOr(item.quantity, 0)} {unitInfo.baseUnitLabel} equivalent</span>
+                      <strong>ETB {lineTotal.toFixed(2)}</strong>
+                      <small>ETB {unitPrice.toFixed(2)} / {item.selling_unit_label}</small>
+                    </div>
+                    {unitPrice <= 0 && (
+                      <div className="pos-prescription-manual-note" role="alert">
+                        <strong>Price unavailable.</strong>
+                        <span>Set and verify a valid selling price for this unit before checkout.</span>
+                      </div>
+                    )}
+                  </section>
+
                 </article>
               );
             })}
@@ -1292,7 +1610,10 @@ export const POS = ({
 
         {/* ══ RIGHT · ORDER SUMMARY ══ */}
         <aside className="pos-sidebar dot-grid">
-          <h3 className="pos-summary-title">Order Summary</h3>
+          <div className="pos-summary-heading">
+            <h3 className="pos-summary-title">Order summary</h3>
+            <span>{cart.length} {cart.length === 1 ? "medicine" : "medicines"}</span>
+          </div>
 
           {aiWarnings.length > 0 && (
             <div className={`interaction-box ${hasCriticalInteractions ? "danger" : "warn"}`}>
@@ -1343,22 +1664,79 @@ export const POS = ({
             </div>
           )}
 
-          <div className="summary-row">
-            <span>Medicines</span>
-            <strong>{cart.length}</strong>
-          </div>
+          <section className="pos-order-totals" aria-label="Order totals">
+            <div className="summary-row"><span>Subtotal</span><strong>ETB {calculateSubtotal.toFixed(2)}</strong></div>
+            <div className="summary-row"><span>Discount</span><strong>− ETB {(Number.isFinite(discountAmount) ? discountAmount : 0).toFixed(2)}</strong></div>
+            <div className="summary-row"><span>Additional charges</span><strong>ETB {(Number.isFinite(additionalCharges) ? additionalCharges : 0).toFixed(2)}</strong></div>
+            <div className="summary-total">
+              <span>Grand total</span>
+              <span className="summary-total-value">ETB {calculateTotal.toFixed(2)}</span>
+            </div>
+            {paymentType === "CREDIT" && <div className="summary-row"><span>Balance due</span><strong>ETB {Math.max(0, calculateTotal - (Number.isFinite(paymentAmount) ? paymentAmount : 0)).toFixed(2)}</strong></div>}
+            {paymentType === "FULL_CASH" && paymentMethod === "CASH" && <div className="summary-row"><span>Change</span><strong>ETB {changeDue.toFixed(2)}</strong></div>}
+          </section>
 
-          <div className="summary-total">
-            <span>Total</span>
-            <span className="summary-total-value">
-              ETB {calculateTotal.toFixed(2)}
-            </span>
-          </div>
+          <section className="pos-payment-section">
+            <button
+              type="button"
+              className="pos-payment-toggle"
+              aria-expanded={paymentDetailsOpen}
+              onClick={() => setPaymentDetailsOpen((open) => !open)}
+            >
+              <span><CreditCard size={16} /> Payment details</span>
+              {paymentDetailsOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            </button>
+          {paymentDetailsOpen && <div className="pos-payment-fields">
+            <label className="rx-field">
+              <span className="pos-payment-label"><BadgePercent size={13} /> Discount (ETB)</span>
+              <input type="number" min="0" step="0.01" value={discountInput} onChange={(event) => setDiscountInput(event.target.value)} />
+            </label>
+            <label className="rx-field">
+              <span className="pos-payment-label"><Receipt size={13} /> Additional charges (ETB)</span>
+              <input type="number" min="0" step="0.01" value={additionalChargesInput} onChange={(event) => setAdditionalChargesInput(event.target.value)} />
+            </label>
+            <label className="rx-field">
+              <span className="pos-payment-label"><CreditCard size={13} /> Payment method</span>
+              <select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}>
+                <option value="CASH">Cash</option><option value="CARD">Card</option><option value="TRANSFER">Transfer</option><option value="OTHER">Other</option>
+              </select>
+            </label>
+            <label className="rx-field">
+              <span className="pos-payment-label"><Wallet size={13} /> Payment type</span>
+              <select value={paymentType} onChange={(event) => setPaymentType(event.target.value)}>
+                <option value="FULL_CASH">Paid in full</option><option value="CREDIT">Credit</option>
+              </select>
+            </label>
+            {paymentType === "CREDIT" && (
+              <>
+                <label className="rx-field">Amount paid (ETB)
+                  <input type="number" min="0" step="0.01" value={paidAmountInput} onChange={(event) => setPaidAmountInput(event.target.value)} />
+                </label>
+                <label className="rx-field">Customer name
+                  <input value={customerName} onChange={(event) => setCustomerName(event.target.value)} />
+                </label>
+                <label className="rx-field">Customer phone (optional)
+                  <input value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} />
+                </label>
+                <label className="rx-field">Due date
+                  <input type="date" value={dueDate} onChange={(event) => setDueDate(event.target.value)} />
+                </label>
+              </>
+            )}
+            {paymentType === "FULL_CASH" && paymentMethod === "CASH" && (
+              <label className="rx-field">Cash received (ETB)
+                <span className="pos-payment-label"><Wallet size={13} /> Cash received</span>
+                <input type="number" min="0" step="0.01" value={cashReceivedInput} onChange={(event) => setCashReceivedInput(event.target.value)} placeholder={calculateTotal.toFixed(2)} />
+              </label>
+            )}
+          </div>}
+          </section>
+          {!paymentInputsValid && <div className="stock-problem"><strong>Payment details need attention</strong><div>{paymentValidationMessage}</div></div>}
 
           {stockProblems.length > 0 && (
             <div className="stock-problem">
-              <strong>Stock problem</strong>
-              <div>One or more quantities exceed available stock.</div>
+              <strong>Review required</strong>
+              <div>Correct missing medicine data, complete required directions, select a final quantity, and keep it within available stock.</div>
             </div>
           )}
 
@@ -1369,10 +1747,29 @@ export const POS = ({
             className="btn-scan checkout-btn"
           >
             <ShoppingCart size={19} />
-            {aiLoading ? "Checking Drugs…" : "Checkout & Pay"}
+            <span>{aiLoading ? "Checking medicines…" : "Checkout & Pay"}</span>
+            <strong>ETB {calculateTotal.toFixed(2)}</strong>
           </button>
         </aside>
       </div>
+
+      {cart.length > 0 && (
+        <div className="pos-mobile-cart-bar" role="region" aria-label="Checkout summary">
+          <div className="pos-mobile-cart-summary">
+            <ShoppingCart size={16} />
+            <span>{selectedItemCount} item{selectedItemCount === 1 ? "" : "s"}</span>
+            <strong>ETB {calculateTotal.toFixed(2)}</strong>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary pos-mobile-checkout"
+            onClick={handleCheckout}
+            disabled={checkoutBlocked}
+          >
+            Checkout
+          </button>
+        </div>
+      )}
 
       {/* ══ CHECKOUT CONFIRMATION (critical interactions / controlled meds) ══ */}
       {showInteractionConfirm && (
@@ -1506,6 +1903,27 @@ export const POS = ({
             </div>
           </div>
         </div>
+      )}
+
+      {calculatorMedicine && (
+        <POSMedicineCalculator
+          key={calculatorCartKey}
+          medicine={calculatorMedicine}
+          unitInfo={getSellingUnitInfo(calculatorMedicine)}
+          onClose={() => setCalculatorCartKey(null)}
+          onApply={applyCalculatedQuantity}
+        />
+      )}
+
+      {showDosageReference && (
+        <POSCalculatorModal mode="dosage" onClose={() => setShowDosageReference(false)} />
+      )}
+
+      {selectedDetailMedicineId && (
+        <MedicineLearnModal
+          medicineId={selectedDetailMedicineId}
+          onClose={() => setSelectedDetailMedicineId(null)}
+        />
       )}
 
       {/* Interaction details drawer */}

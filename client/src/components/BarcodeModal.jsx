@@ -4,7 +4,11 @@ import {
   Frame, Zap, ZapOff, RefreshCw,
 } from 'lucide-react';
 import { inventoryAPI } from '../services/api';
-import { Html5Qrcode } from 'html5-qrcode';
+import {
+  Html5Qrcode,
+  Html5QrcodeScannerState,
+  Html5QrcodeSupportedFormats,
+} from 'html5-qrcode';
 import './BarcodeModal.css';
 
 /**
@@ -53,6 +57,8 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
   const [torchSupported, setTorchSupported] = useState(false);
 
   const scannerRef = useRef(null);
+  const startingScannerRef = useRef(null);
+  const lookupRef = useRef(null);
   const processingRef = useRef(false);
   const mountedRef = useRef(true);
   const lastScanRef = useRef({ code: null, at: 0 });
@@ -67,40 +73,90 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
     const scanner = scannerRef.current;
     if (!scanner) return;
 
-    try {
-      const state = typeof scanner.getState === 'function' ? scanner.getState() : null;
-      if (state === 'NOT_STARTED' || state === 'STOPPED' || state === 'PAUSED' || state === undefined) {
-        scannerRef.current = null;
-        return;
-      }
-    } catch { /* state check is best-effort */ }
+    const pendingStart = startingScannerRef.current;
+    if (pendingStart?.scanner === scanner) {
+      try { await pendingStart.promise; } catch { /* start handler reports camera errors */ }
+    }
 
-    try { await scanner.stop(); } catch { /* ignore */ }
-    try { scanner.clear(); } catch { /* ignore */ }
-    scannerRef.current = null;
+    if (scannerRef.current !== scanner) return;
+
+    try {
+      const state = scanner.getState();
+      if (state !== Html5QrcodeScannerState.NOT_STARTED) {
+        await scanner.stop();
+      }
+    } catch (err) {
+      console.error('Unable to stop the camera scanner cleanly:', err);
+    } finally {
+      try { scanner.clear(); } catch (err) {
+        console.error('Unable to clear the camera scanner:', err);
+      }
+      if (scannerRef.current === scanner) scannerRef.current = null;
+    }
   }, []);
 
   const startScanner = useCallback(async (activeFrame) => {
     await stopScanner();
 
     if (!mountedRef.current) return;
+    setCameraError('');
+    setIsScanning(false);
 
     const readerElement = document.getElementById('barcode-reader');
     if (!readerElement) {
       setCameraError('Scanner could not initialize. Please use manual entry.');
       return;
     }
+    if (!window.isSecureContext) {
+      setCameraError('Camera access requires a secure connection (HTTPS or localhost). You can still enter the code manually.');
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('This browser does not support camera access. You can still enter the code manually.');
+      return;
+    }
 
     try {
-      const scanner = new Html5Qrcode('barcode-reader', {
-        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
-        formatsToSupport: undefined, // all supported formats (barcodes + QR)
-      });
-      scannerRef.current = scanner;
+      let cameras = [];
+      try {
+        cameras = await Html5Qrcode.getCameras();
+      } catch {
+        // Some browsers hide device labels until camera permission is granted.
+      }
 
-      await scanner.start(
+      const rearCamera = cameras.find((camera) => /back|rear|environment|world/i.test(camera.label || ''));
+      const candidates = [
+        ...(rearCamera ? [rearCamera.id] : []),
         { facingMode: 'environment' },
-        {
+        ...cameras.filter((camera) => camera.id !== rearCamera?.id).map((camera) => camera.id),
+      ];
+      let started = false;
+      let activeScanner = null;
+      let lastStartError = null;
+
+      for (const cameraConfig of candidates) {
+        const scanner = new Html5Qrcode('barcode-reader', {
+          experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+          formatsToSupport: [
+            Html5QrcodeSupportedFormats.QR_CODE,
+            Html5QrcodeSupportedFormats.EAN_13,
+            Html5QrcodeSupportedFormats.EAN_8,
+            Html5QrcodeSupportedFormats.UPC_A,
+            Html5QrcodeSupportedFormats.UPC_E,
+            Html5QrcodeSupportedFormats.CODE_128,
+            Html5QrcodeSupportedFormats.CODE_39,
+            Html5QrcodeSupportedFormats.CODE_93,
+            Html5QrcodeSupportedFormats.ITF,
+            Html5QrcodeSupportedFormats.CODABAR,
+            Html5QrcodeSupportedFormats.DATA_MATRIX,
+            Html5QrcodeSupportedFormats.PDF_417,
+            Html5QrcodeSupportedFormats.AZTEC,
+          ],
+        });
+        scannerRef.current = scanner;
+        const startPromise = scanner.start(
+          cameraConfig,
+          {
           fps: 15,
           qrbox: (vw, vh) => ({
             width: Math.max(140, Math.floor(vw * activeFrame.wf)),
@@ -108,27 +164,46 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
           }),
           aspectRatio: 1.6,
           disableFlip: false,
-        },
-        async (decodedText) => {
-          /* Debounce identical rapid re-reads of the same code */
-          const now = Date.now();
-          if (
-            lastScanRef.current.code === decodedText &&
-            now - lastScanRef.current.at < 1500 &&
-            processingRef.current
-          ) return;
-          lastScanRef.current = { code: decodedText, at: now };
-          handleLookup(decodedText);
-        },
-        () => { /* no-code frames are normal */ }
-      );
+          },
+          (decodedText) => {
+            const now = Date.now();
+            if (
+              lastScanRef.current.code === decodedText &&
+              now - lastScanRef.current.at < 1500 &&
+              processingRef.current
+            ) return;
+            lastScanRef.current = { code: decodedText, at: now };
+            lookupRef.current?.(decodedText);
+          },
+          () => { /* no-code frames are normal */ }
+        );
+        startingScannerRef.current = { scanner, promise: startPromise };
+        try {
+          await startPromise;
+          started = true;
+          activeScanner = scanner;
+          break;
+        } catch (err) {
+          lastStartError = err;
+          if (startingScannerRef.current?.scanner === scanner) startingScannerRef.current = null;
+          try { scanner.clear(); } catch (clearError) {
+            console.error('Unable to clear a failed camera attempt:', clearError);
+          }
+          if (scannerRef.current === scanner) scannerRef.current = null;
+          if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') break;
+        } finally {
+          if (startingScannerRef.current?.scanner === scanner && started) startingScannerRef.current = null;
+        }
+      }
+
+      if (!started) throw lastStartError || new Error('No camera is available.');
 
       if (mountedRef.current) {
         setIsScanning(true);
 
         // Detect torch support once the track exists
         try {
-          const caps = scanner.getRunningTrackCapabilities?.();
+          const caps = activeScanner?.getRunningTrackCapabilities?.();
           setTorchSupported(Boolean(caps && 'torch' in caps));
         } catch {
           setTorchSupported(false);
@@ -140,7 +215,14 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
 
       if (mountedRef.current) {
         setIsScanning(false);
-        setCameraError('Camera is unavailable or permission was denied. You can still enter the barcode or QR code manually.');
+        const reason = err?.name === 'NotAllowedError'
+          ? 'Camera permission was denied.'
+          : err?.name === 'NotFoundError'
+            ? 'No camera was found on this device.'
+            : err?.name === 'NotReadableError'
+              ? 'The camera is already in use by another application.'
+              : 'The camera could not be started.';
+        setCameraError(`${reason} You can retry or enter the barcode or QR code manually.`);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -149,8 +231,6 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
     /* Start/stop with modal open state AND frame changes (instant frame swap) */
   useEffect(() => {
     if (!isOpen) return undefined;
-
-    let cancelled = false;
 
     const boot = async () => {
       setBarcodeInput('');
@@ -172,19 +252,23 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
     boot();
 
     return () => {
-      cancelled = true;
       stopScanner();
       processingRef.current = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
-  /* When consent is given, start the scanner */
+  /* Start only after the user explicitly allows camera access. */
   useEffect(() => {
     if (isOpen && cameraConsentGiven && !isScanning) {
-      startScanner(frame).catch(() => {});
+      startScanner(frame).catch((err) => {
+        console.error('Camera start failed:', err);
+        if (mountedRef.current) {
+          setCameraError('The camera could not be started. You can retry or enter the code manually.');
+        }
+      });
     }
-  }, [isOpen, cameraConsentGiven]);
+  }, [isOpen, cameraConsentGiven, isScanning, frame, startScanner]);
 
   /* Frame change while open: warm-swap the scanner (permission already held) */
   const changeFrame = async (key) => {
@@ -212,8 +296,7 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
     }
   };
 
-  const closeModal = useCallback(async () => {
-    await stopScanner();
+  const closeModal = useCallback(() => {
     if (mountedRef.current) {
       setIsScanning(false);
       setIsLookingUp(false);
@@ -223,6 +306,7 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
       setUnknownCode(null);
       setFlash(false);
     }
+    stopScanner();
     onClose?.();
   }, [onClose, stopScanner]);
 
@@ -244,7 +328,7 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
     [
       item?.barcode, item?.bar_code, item?.barcode_number,
       item?.qr_code, item?.qrCode, item?.qr,
-      item?.batch_number, item?.generic_name, item?.brand_name, item?.strength,
+      item?.batch_number,
     ]
       .filter((v) => v !== undefined && v !== null)
       .map(normalizeLookupValue)
@@ -263,21 +347,24 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
       }
 
       try {
-        const response = await inventoryAPI.getStock({ search: actualCode });
+        const response = await inventoryAPI.getStock({ search: actualCode, pos: true });
         const matches = extractStockRows(response);
         const normalizedCode = normalizeLookupValue(actualCode);
 
-        // Prefer an exact scan match, fall back to the first valid row.
+        // Never add a fuzzy search result for a code that did not match exactly.
         const exactMatch = matches.find((item) => getCodeValues(item).includes(normalizedCode));
-        const found = exactMatch || matches[0] || null;
 
-        if (!found) {
+        if (!exactMatch) {
+          try {
+            await scannerRef.current?.pause(true);
+          } catch (pauseError) {
+            console.error('Unable to pause scanner after an unmatched code:', pauseError);
+          }
           if (mountedRef.current) {
             setUnknownCode(actualCode);
             setError('');
             setIsLookingUp(false);
           }
-          processingRef.current = false;
           return;
         }
 
@@ -290,7 +377,7 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
           setIsLookingUp(false);
         }
 
-        onScanSuccess?.(found);
+        onScanSuccess?.(exactMatch);
         onClose?.();
       } catch (err) {
         console.error('Barcode lookup failed:', err);
@@ -305,8 +392,20 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
     },
     [barcodeInput, onClose, onScanSuccess, stopScanner]
   );
+  lookupRef.current = handleLookup;
 
   const handleManualLookup = () => handleLookup(barcodeInput);
+
+  const handleResumeScanning = async () => {
+    try {
+      await scannerRef.current?.resume();
+      processingRef.current = false;
+      setUnknownCode(null);
+    } catch (err) {
+      console.error('Camera resume failed:', err);
+      setCameraError('Camera scanning could not resume. Retry the camera or enter the code manually.');
+    }
+  };
 
   const handleKeyDown = (event) => {
     if (event.key === 'Enter') {
@@ -355,6 +454,21 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
         <div className="barcode-modal__body">
           <div className="scanner-shell">
             <div id="barcode-reader" className="barcode-reader" />
+
+            {!cameraConsentGiven && !cameraError && !isLookingUp && (
+              <div className="scanner-consent">
+                <div className="scanner-fallback__icon"><Camera size={24} /></div>
+                <strong>Use your camera to scan</strong>
+                <p>Allow camera access to scan a barcode or QR code. You can also enter the code below.</p>
+                <button
+                  type="button"
+                  className="scanner-consent__button"
+                  onClick={() => setCameraConsentGiven(true)}
+                >
+                  <Camera size={15} /> Start camera
+                </button>
+              </div>
+            )}
 
             {!cameraError && !isLookingUp && (
               <>
@@ -405,7 +519,7 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
               </>
             )}
 
-            {(isSwapping || (!isScanning && !cameraError && !isLookingUp)) && (
+            {(isSwapping || (cameraConsentGiven && !isScanning && !cameraError && !isLookingUp)) && (
               <div className="scanner-boot" aria-live="polite">
                 <Loader2 size={20} className="spin" />
                 <span>{isSwapping ? 'Adjusting frame…' : 'Starting camera…'}</span>
@@ -429,6 +543,13 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
                 <div className="scanner-fallback__icon"><Camera size={24} /></div>
                 <strong>Camera unavailable</strong>
                 <p>{cameraError}</p>
+                <button
+                  type="button"
+                  className="scanner-consent__button"
+                  onClick={() => startScanner(frame)}
+                >
+                  <RefreshCw size={14} /> Retry camera
+                </button>
               </div>
             )}
           </div>
@@ -447,6 +568,10 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
                 onChange={(event) => {
                   setBarcodeInput(event.target.value);
                   if (error) setError('');
+                  if (unknownCode) {
+                    setUnknownCode(null);
+                    processingRef.current = false;
+                  }
                 }}
                 onKeyDown={handleKeyDown}
                 placeholder="Type or plug in a USB scanner…"
@@ -499,10 +624,18 @@ export const BarcodeModal = ({ isOpen, onClose, onScanSuccess, onRegisterRequest
                 <PackagePlus size={15} />
                 Yes, Register Medicine
               </button>
+              <button
+                type="button"
+                className="scanner-rescan-btn"
+                onClick={handleResumeScanning}
+              >
+                <RefreshCw size={14} />
+                {cameraConsentGiven && isScanning ? 'Scan another code' : 'Try another code'}
+              </button>
             </div>
           )}
 
-          {!error && !unknownCode && !cameraError && !isLookingUp && (
+          {!error && !unknownCode && !cameraError && !isLookingUp && cameraConsentGiven && (
             <div className="scanner-status">
               <span className={`scanner-status__dot ${isScanning ? 'scanner-status__dot--active' : ''}`} />
               <span>

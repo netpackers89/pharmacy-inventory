@@ -1,10 +1,54 @@
 const db = require('../config/db');
 const importService = require('../services/importService');
+const medicineSetupSpreadsheet = require('../services/medicineSetupSpreadsheet');
 const {
     validatePackagingInput,
+    validateMedicineSetupCompatibility,
+    validateAdministrationRoute,
     baseUnitFromDosageForm,
 } = require('../utils/packaging');
 const { enqueueMedicineCheck } = require('../services/inventoryAlertService');
+const { isCurrencyAmount } = require('../utils/finance');
+const { normalizeMedicineStrength } = require('../utils/medicineStrength');
+const COUNTRIES_BY_CODE = new Map(
+    require('../data/countries.json').map(({ code, name }) => [code, name])
+);
+
+async function resolveManufacturer(client, manufacturerId, manufacturerName, countryCode, countryName) {
+    const code = countryCode === undefined || countryCode === null || countryCode === ''
+        ? null
+        : String(countryCode).trim().toUpperCase();
+    if (code && !COUNTRIES_BY_CODE.has(code)) {
+        throw new Error('Country of manufacture must use a two-letter ISO country code.');
+    }
+    if (manufacturerId === undefined || manufacturerId === null || manufacturerId === '') {
+        const name = String(manufacturerName || '').trim();
+        if (name.length > 150) throw Object.assign(new Error('Manufacturer name must be 150 characters or fewer.'), { status: 400 });
+        return {
+            manufacturer_id: null,
+            manufacturer: name || null,
+            country_code: code,
+            country: code ? COUNTRIES_BY_CODE.get(code) : String(countryName || '').trim() || null,
+        };
+    }
+    const id = Number(manufacturerId);
+    if (!Number.isInteger(id) || id < 1) throw new Error('Select a valid saved manufacturer.');
+    const result = await client.query(
+        'SELECT manufacturer_id, name, country_code FROM manufacturers WHERE manufacturer_id = $1',
+        [id]
+    );
+    if (!result.rows.length) throw new Error('Selected manufacturer does not exist.');
+    const record = result.rows[0];
+    const resolvedCountryCode = countryCode === undefined ? record.country_code || null : code;
+    return {
+        manufacturer_id: record.manufacturer_id,
+        manufacturer: record.name,
+        country_code: resolvedCountryCode,
+        country: resolvedCountryCode
+            ? COUNTRIES_BY_CODE.get(resolvedCountryCode) || null
+            : String(countryName || '').trim() || null,
+    };
+}
 
 // Get all medicines with their calculated total stock from batches.
 // Supports OPTIONAL server-side pagination + filters (used by the Medicines
@@ -70,6 +114,7 @@ exports.getAllMedicines = async (req, res) => {
             const rows = await db.query(`
                 SELECT m.*,
                        COALESCE(SUM(b.stock_quantity), 0) AS stock_on_hand,
+                       ARRAY_REMOVE(ARRAY_AGG(DISTINCT b.barcode), NULL) AS barcodes,
                        COUNT(DISTINCT b.batch_id) FILTER (WHERE b.status = 'ACTIVE') AS active_batches,
                        MIN(b.expiry_date) FILTER (WHERE b.status = 'ACTIVE' AND b.expiry_date >= CURRENT_DATE AND b.stock_quantity > 0) AS nearest_expiry,
                        COUNT(DISTINCT b.batch_id) FILTER (
@@ -86,11 +131,7 @@ exports.getAllMedicines = async (req, res) => {
                 LEFT JOIN categories c ON m.category_id = c.category_id
                 LEFT JOIN sub_categories sc ON m.sub_category_id = sc.sub_category_id
                 ${whereSql}
-                GROUP BY m.medicine_id, m.generic_name, m.brand_name, m.strength, m.dosage_form, m.created_at,
-                         m.image_url, m.manufacturer, m.country, m.route, m.prescription_type,
-                         m.reorder_level, m.max_level, m.status, m.category_id, m.sub_category_id,
-                         m.description, m.indications, m.contraindications, m.side_effects, m.warnings,
-                         m.storage_conditions, m.updated_at, c.name, sc.name
+                GROUP BY m.medicine_id, c.name, sc.name
                 ORDER BY ${sortColumn} ${order} NULLS LAST, m.generic_name ASC, m.medicine_id ASC
                 LIMIT ${limit} OFFSET ${(pageNum - 1) * limit}
             `, params);
@@ -108,6 +149,7 @@ exports.getAllMedicines = async (req, res) => {
         const result = await db.query(`
             SELECT m.*, 
                    COALESCE(SUM(b.stock_quantity), 0) AS stock_on_hand,
+                   ARRAY_REMOVE(ARRAY_AGG(DISTINCT b.barcode), NULL) AS barcodes,
                    COUNT(DISTINCT b.batch_id) FILTER (WHERE b.status = 'ACTIVE') AS active_batches,
                    c.name as category_name,
                    sc.name as sub_category_name
@@ -179,12 +221,70 @@ exports.getMedicineById = async (req, res) => {
                    b.qr_code,
                    b.abc_category,
                    b.ven_category,
+                   b.bottle_size_ml,
+                   b.packaging_verified,
+                   b.minimum_stock,
+                   b.maximum_stock,
+                   b.shelf_location,
+                   b.invoice_id,
                    s.supplier_id,
                    s.name AS supplier_name,
                    s.contact_person AS supplier_contact,
-                   s.phone AS supplier_phone
+                   s.phone AS supplier_phone,
+                   receipt.resupply_id,
+                   receipt.resupply_date AS received_date,
+                   receipt.invoice_number,
+                   receipt.receipt_quantity,
+                   receipt.free_quantity,
+                   receipt.receipt_buy_price,
+                   receipt.receipt_total_amount,
+                   ca.paid_amount AS receipt_paid_amount,
+                   ca.balance_due AS receipt_balance_due,
+                   ca.payment_status AS receipt_payment_status,
+                   receipt.payment_date AS receipt_payment_date,
+                   receipt.payment_method AS receipt_payment_method,
+                   si.fs_number
             FROM batches b
             LEFT JOIN suppliers s ON b.supplier_id = s.supplier_id
+            LEFT JOIN LATERAL (
+                SELECT r.resupply_id, r.resupply_date, r.invoice_number,
+                       ri.quantity AS receipt_quantity, ri.free_quantity,
+                       ri.buy_price AS receipt_buy_price, ri.total_price AS receipt_total_amount,
+                       COALESCE(
+                           (SELECT MAX(sip.payment_date)
+                            FROM supplier_invoice_payments sip
+                            WHERE sip.receipt_batch_id = b.batch_id),
+                           (SELECT MAX(cp.payment_date)::date
+                            FROM credit_payments cp
+                            JOIN credit_accounts paid_account
+                              ON paid_account.credit_account_id = cp.credit_account_id
+                            WHERE paid_account.resupply_id = r.resupply_id
+                              AND paid_account.transaction_type = 'PURCHASE')
+                       ) AS payment_date,
+                       COALESCE(
+                           (SELECT sip.payment_method
+                            FROM supplier_invoice_payments sip
+                            WHERE sip.receipt_batch_id = b.batch_id
+                            ORDER BY sip.payment_date DESC, sip.payment_id DESC
+                            LIMIT 1),
+                           (SELECT cp.payment_method
+                            FROM credit_payments cp
+                            JOIN credit_accounts paid_account
+                              ON paid_account.credit_account_id = cp.credit_account_id
+                            WHERE paid_account.resupply_id = r.resupply_id
+                              AND paid_account.transaction_type = 'PURCHASE'
+                            ORDER BY cp.payment_date DESC, cp.credit_payment_id DESC
+                            LIMIT 1)
+                       ) AS payment_method
+                FROM resupply_items ri
+                JOIN resupplies r ON r.resupply_id = ri.resupply_id
+                WHERE ri.batch_id = b.batch_id
+                ORDER BY r.created_at DESC, ri.resupply_item_id DESC
+                LIMIT 1
+            ) receipt ON TRUE
+            LEFT JOIN credit_accounts ca
+              ON ca.resupply_id = receipt.resupply_id AND ca.transaction_type = 'PURCHASE'
+            LEFT JOIN supplier_invoices si ON si.invoice_id = b.invoice_id
             WHERE b.medicine_id = $1 AND b.status != 'INACTIVE'
             ORDER BY b.expiry_date ASC NULLS LAST, b.batch_id DESC
         `, [id]);
@@ -226,6 +326,7 @@ exports.addMedicine = async (req, res) => {
             brand_name,
             strength,
             dosage_form,
+            drug_class,
             manufacturer,
             country,
             route,
@@ -256,7 +357,8 @@ exports.addMedicine = async (req, res) => {
             dispense_frequency,
             dispense_frequency_interval,
             dispense_duration_days,
-            dispense_route
+            dispense_route,
+            puff_capacity
         } = req.body;
 
         const current_user_id = req.user && req.user.user_id;
@@ -264,6 +366,10 @@ exports.addMedicine = async (req, res) => {
         if (!current_user_id) {
             return res.status(401).json({ error: 'Authenticated staff account required' });
         }
+        if (!['OTC', 'PRESCRIPTION', 'CONTROLLED'].includes(String(prescription_type || '').toUpperCase())) {
+            throw new Error('Choose an explicit OTC, PRESCRIPTION, or CONTROLLED classification.');
+        }
+        const normalizedStrength = normalizeMedicineStrength(strength);
 
         // Validations
         if (generic_name) {
@@ -273,18 +379,6 @@ exports.addMedicine = async (req, res) => {
             }
         }
         
-        if (strength) {
-            const normalized = String(strength).trim();
-            if (!normalized) {
-                throw new Error('Strength is required.');
-            }
-            // Accept formats like: 500 mg, 250mg, 5 mL, 100 IU, 10%, 250mg/5mL, 1:1000, etc.
-            const strRegex = /^\d+(?:\.\d+)?\s*(?:%|mg|g|mcg|μ|ug|ml|l|iu|units?|meq|mmol)?(?:\s*\/\s*\d+(?:\.\d+)?\s*(?:%|mg|g|mcg|μ|ug|ml|l|iu|units?|meq|mmol)?)?$/i;
-            if (!strRegex.test(normalized)) {
-                throw new Error('Strength must match standard pharmaceutical formats (e.g., 500 mg, 250mg, 5 mL, 100 IU, 10%).');
-            }
-        }
-
         if (category_id && sub_category_id) {
             const validSub = await client.query('SELECT 1 FROM sub_categories WHERE category_id = $1 AND sub_category_id = $2', [category_id, sub_category_id]);
             if (validSub.rows.length === 0) {
@@ -321,6 +415,18 @@ exports.addMedicine = async (req, res) => {
         }
 
         const MASS_UNITS = ['mg', 'g', 'kg', 'mcg', 'μg', 'ug'];
+        const bottleSizeMl = req.body.bottle_size_ml === undefined || req.body.bottle_size_ml === null || req.body.bottle_size_ml === ''
+            ? null
+            : Number(req.body.bottle_size_ml);
+        if (bottleSizeMl !== null && (!Number.isFinite(bottleSizeMl) || bottleSizeMl <= 0)) {
+            throw new Error('Bottle capacity must be a positive number of mL.');
+        }
+        const tubeCapacityG = req.body.tube_capacity_g === undefined || req.body.tube_capacity_g === null || req.body.tube_capacity_g === ''
+            ? null
+            : Number(req.body.tube_capacity_g);
+        if (tubeCapacityG !== null && (!Number.isFinite(tubeCapacityG) || tubeCapacityG <= 0)) {
+            throw new Error('Tube capacity must be a positive number of grams.');
+        }
         let massValue = null;
         let massUnitValue = null;
         if (mass !== undefined && mass !== null && mass !== '') {
@@ -342,8 +448,9 @@ exports.addMedicine = async (req, res) => {
             sell_price_unit, sell_price_strip, sell_price_inner_box,
             sell_price_outer_box, dispense_dose, dispense_frequency,
             dispense_frequency_interval, dispense_duration_days, dispense_route,
+            packaging_verified: req.body.packaging_verified,
         });
-
+        validateAdministrationRoute(dosage_form, packaging.dispense_route);
         /*
          * base_unit is NOT NULL and every stock / POS calculation counts in ONE
          * base unit (see utils/packaging.js). The Add/Edit form therefore does
@@ -355,12 +462,29 @@ exports.addMedicine = async (req, res) => {
          * produce: null value in column "base_unit" (Postgres code 23502).
          */
         const resolvedBaseUnit = packaging.base_unit || baseUnitFromDosageForm(dosage_form);
+        validateMedicineSetupCompatibility({
+            dosage_form,
+            base_unit: resolvedBaseUnit,
+            units_per_strip: packaging.units_per_strip,
+            strips_per_inner_box: packaging.strips_per_inner_box,
+            inner_boxes_per_outer_box: packaging.inner_boxes_per_outer_box,
+        });
+        const manufacturerData = await resolveManufacturer(
+            client,
+            req.body.manufacturer_id,
+            manufacturer,
+            req.body.country_code,
+            country
+        );
+        if (!manufacturerData.manufacturer) {
+            throw new Error('Manufacturer name is required.');
+        }
 
         // 1. Create Medicine
         const insertMed = `
             INSERT INTO medicines (
                 category_id, sub_category_id, generic_name, brand_name,
-                strength, dosage_form, manufacturer, country, route, prescription_type,
+                strength, dosage_form, drug_class, manufacturer, country, route, prescription_type,
                 description, indications, contraindications, side_effects,
                 warnings, storage_conditions, reorder_level, max_level,
                 mass, mass_unit, image_url,
@@ -370,13 +494,14 @@ exports.addMedicine = async (req, res) => {
                 sell_price_unit, sell_price_strip, sell_price_inner_box,
                 sell_price_outer_box,
                 dispense_dose, dispense_frequency, dispense_frequency_interval,
-                dispense_duration_days, dispense_route
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37)
+                dispense_duration_days, dispense_route, bottle_size_ml, puff_capacity,
+                tube_capacity_g, packaging_verified, manufacturer_id, country_code
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44)
             RETURNING medicine_id
         `;
         const medValues = [
             category_id || null, sub_category_id || null, generic_name, brand_name,
-            strength, dosage_form, manufacturer || null, country || null, route, prescription_type,
+            normalizedStrength, dosage_form, String(drug_class || '').trim() || null, manufacturerData.manufacturer, manufacturerData.country, route, String(prescription_type).toUpperCase(),
             description, indications, contraindications, side_effects,
             warnings, storage_conditions, reorder_level || 50, max_level || 500,
             massValue, massUnitValue, req.body.image_url || null,
@@ -390,7 +515,7 @@ exports.addMedicine = async (req, res) => {
             packaging.units_per_strip || null,
             packaging.strips_per_inner_box || null,
             packaging.inner_boxes_per_outer_box || null,
-            packaging.allow_open_package !== undefined ? packaging.allow_open_package : true,
+            packaging.allow_open_package !== undefined ? packaging.allow_open_package : false,
             packaging.sell_price_unit || null,
             packaging.sell_price_strip || null,
             packaging.sell_price_inner_box || null,
@@ -400,6 +525,12 @@ exports.addMedicine = async (req, res) => {
             packaging.dispense_frequency_interval || null,
             packaging.dispense_duration_days || null,
             packaging.dispense_route || null,
+            bottleSizeMl,
+            puff_capacity ? Number(puff_capacity) : null,
+            tubeCapacityG,
+            packaging.packaging_verified === true,
+            manufacturerData.manufacturer_id,
+            manufacturerData.country_code,
         ];
 
         const medResult = await client.query(insertMed, medValues);
@@ -417,22 +548,65 @@ exports.addMedicine = async (req, res) => {
                 buy_price,
                 sell_price,
                 quantity,
+                packaging_unit = 'SINGLE_DOSE',
+                units_per_package = 1,
                 barcode,
                 qr_code,
                 abc_category,
-                ven_category
+                ven_category,
+                bottle_size_ml,
+                payment_type = 'FULL_CASH',
+                paid_amount,
+                due_date,
             } = initial_stock;
+
+            const unitsReceived = Number(quantity);
+            const dosesPerPackage = Number(units_per_package);
+            const buyPerUnit = Number(buy_price);
+            const sellPerUnit = Number(sell_price);
+            const unitKey = String(packaging_unit).toUpperCase();
+            const batchBottleSizeMl = bottle_size_ml === undefined || bottle_size_ml === null || bottle_size_ml === ''
+                ? bottleSizeMl
+                : Number(bottle_size_ml);
+            if (!['SINGLE_DOSE', 'STRIP', 'INNER_BOX', 'OUTER_BOX'].includes(unitKey) ||
+                !Number.isInteger(unitsReceived) || unitsReceived < 1 ||
+                !Number.isInteger(dosesPerPackage) || dosesPerPackage < 1 ||
+                !isCurrencyAmount(buyPerUnit) || buyPerUnit <= 0 ||
+                !isCurrencyAmount(sellPerUnit) || sellPerUnit <= 0 ||
+                !String(barcode || '').trim() ||
+                (batchBottleSizeMl !== null && (!Number.isFinite(batchBottleSizeMl) || batchBottleSizeMl <= 0))) {
+                throw new Error('Initial stock needs a valid package, quantities, prices, and barcode.');
+            }
+            const purchaseTotal = Number((unitsReceived * buyPerUnit).toFixed(2));
+            const paymentType = String(payment_type).toUpperCase();
+            if (!['FULL_CASH', 'CREDIT'].includes(paymentType)) {
+                throw new Error('Initial stock payment method must be FULL_CASH or CREDIT.');
+            }
+            const initialPaid = paymentType === 'FULL_CASH' ? purchaseTotal : Number(paid_amount);
+            if (!isCurrencyAmount(initialPaid) || initialPaid < 0 || initialPaid > purchaseTotal) {
+                throw new Error('Initial stock paid amount must be between zero and the purchase total, using no more than two decimal places.');
+            }
+            const paidAmount = Number(initialPaid.toFixed(2));
+            const balanceDue = Number((purchaseTotal - paidAmount).toFixed(2));
+            if (paymentType === 'CREDIT' && balanceDue > 0 && !due_date) {
+                throw new Error('A due date is required for initial stock credit.');
+            }
+            const paymentStatus = balanceDue === 0 ? 'PAID' : paidAmount > 0 ? 'PARTIAL' : 'UNPAID';
+            const stockReceived = unitsReceived * dosesPerPackage;
 
             const insertBatch = `
                 INSERT INTO batches (
                     medicine_id, supplier_id, batch_number, manufacture_date,
-                    expiry_date, buy_price, sell_price, stock_quantity, barcode, qr_code, abc_category, ven_category
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                    expiry_date, buy_price, sell_price, stock_quantity, barcode, qr_code, abc_category, ven_category,
+                    packaging_unit, units_per_package, single_doses_received, bottle_size_ml, packaging_verified
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                 RETURNING batch_id
             `;
             const batchValues = [
                 medicine_id, supplier_id, batch_number, manufacture_date || null,
-                expiry_date, buy_price, sell_price, quantity, barcode || null, qr_code || null, abc_category || null, ven_category || null
+                expiry_date, buyPerUnit / dosesPerPackage, sellPerUnit / dosesPerPackage, stockReceived, barcode.trim(), qr_code || null,
+                abc_category || null, ven_category || null, unitKey, dosesPerPackage, stockReceived,
+                batchBottleSizeMl, initial_stock.packaging_verified === true
             ];
             
             const batchResult = await client.query(insertBatch, batchValues);
@@ -446,11 +620,67 @@ exports.addMedicine = async (req, res) => {
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7)
             `;
             await client.query(insertMovement, [
-                batch_id, current_user_id, 'RESUPPLY', quantity, 0, quantity, 'Initial stock entry'
+                batch_id, current_user_id, 'RESUPPLY', stockReceived, 0, stockReceived, 'Initial stock entry'
+            ]);
+
+            const resupply = await client.query(`
+                INSERT INTO resupplies (supplier_id, user_id, invoice_number, total_amount, status)
+                VALUES ($1, $2, $3, $4, 'COMPLETED')
+                RETURNING resupply_id
+            `, [supplier_id, current_user_id, batch_number || null, purchaseTotal]);
+            await client.query(`
+                INSERT INTO resupply_items (resupply_id, batch_id, quantity, buy_price, total_price)
+                VALUES ($1, $2, $3, $4, $5)
+            `, [resupply.rows[0].resupply_id, batch_id, unitsReceived, buyPerUnit, purchaseTotal]);
+
+            const supplier = await client.query(
+                'SELECT name, phone FROM suppliers WHERE supplier_id = $1',
+                [supplier_id]
+            );
+            const credit = await client.query(`
+                INSERT INTO credit_accounts (
+                    transaction_type, resupply_id, total_amount, paid_amount, balance_due,
+                    payment_status, payment_method, party_name, phone_number, due_date, created_by
+                )
+                VALUES ('PURCHASE', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                RETURNING credit_account_id
+            `, [
+                resupply.rows[0].resupply_id, purchaseTotal, paidAmount, balanceDue,
+                paymentStatus, paymentType, supplier.rows[0]?.name || 'Supplier',
+                supplier.rows[0]?.phone || null, balanceDue > 0 ? due_date : null, current_user_id,
+            ]);
+            if (paidAmount > 0) {
+                await client.query(`
+                    INSERT INTO credit_payments (credit_account_id, amount, recorded_by, notes)
+                    VALUES ($1, $2, $3, $4)
+                `, [
+                    credit.rows[0].credit_account_id, paidAmount, current_user_id,
+                    paymentType === 'FULL_CASH' ? 'Payment at initial stock receipt' : 'Initial payment at supplier credit receipt',
+                ]);
+            }
+            await client.query(`
+                INSERT INTO audit_logs (
+                    user_id, action, module, table_name, record_id, entity_type,
+                    entity_id, description, new_values, ip_address, user_agent, status
+                )
+                VALUES ($1, 'INITIAL_STOCK_PAYMENT_RECORDED', 'FINANCE', 'resupplies', $2, 'purchase', $2, $3, $4::jsonb, $5, $6, 'SUCCESS')
+            `, [
+                current_user_id, resupply.rows[0].resupply_id,
+                `Initial stock for medicine ${medicine_id}: total ETB ${purchaseTotal.toFixed(2)}, paid ETB ${paidAmount.toFixed(2)}, balance ETB ${balanceDue.toFixed(2)}.`,
+                JSON.stringify({ payment_type: paymentType, total_amount: purchaseTotal, paid_amount: paidAmount, balance_due: balanceDue, due_date: balanceDue > 0 ? due_date : null }),
+                req.ipAddress || null, req.userAgent || null,
             ]);
         }
 
         await client.query('COMMIT');
+
+        try {
+            require('../socket').getIO().emit('data_updated', {
+                topic: 'medicines',
+                medicine_id,
+                stock_added: Boolean(initial_stock),
+            });
+        } catch (_) {}
 
         /*
          * Telegram alert check — AFTER the transaction is committed and the
@@ -464,7 +694,7 @@ exports.addMedicine = async (req, res) => {
         await client.query('ROLLBACK');
         console.error(err);
         const msg = err?.message || '';
-        if (msg.includes('must be unique') || msg.includes('Strength must match') || msg.includes('must be atleast') || msg.includes('does not match') || msg.includes('Mass must be') || msg.includes('Mass unit must be') || msg.includes('Clinical Text') || msg === 'Strength is required') {
+        if (msg.includes('must be unique') || msg.includes('Strength must match') || msg.includes('must be atleast') || msg.includes('does not match') || msg.includes('Mass must be') || msg.includes('Mass unit must be') || msg.includes('Clinical Text') || msg.startsWith('Verified ') || msg.startsWith('Partial dispensing') || msg.startsWith('Country of manufacture') || msg.startsWith('Manufacturer name') || msg.startsWith('Select a valid saved manufacturer') || msg.startsWith('Selected manufacturer') || msg === 'Strength is required' || msg.startsWith('Initial stock') || msg.startsWith('A due date is required') || msg.startsWith('Paid amount')) {
             res.status(400).json({ error: msg, details: msg });
         } else {
             res.status(500).json({ error: 'Failed to create medicine', details: msg });
@@ -486,7 +716,7 @@ exports.updateMedicine = async (req, res) => {
         }
                 const {
             category_id, sub_category_id, generic_name, brand_name,
-            strength, dosage_form, manufacturer, country, route, prescription_type,
+                    strength, dosage_form, drug_class, manufacturer, manufacturer_id, country, country_code, route, prescription_type,
             description, indications, contraindications, side_effects,
             warnings, storage_conditions, status, reorder_level, max_level, mass, mass_unit, user_id
             , image_url,
@@ -504,7 +734,8 @@ exports.updateMedicine = async (req, res) => {
             dispense_frequency,
             dispense_frequency_interval,
             dispense_duration_days,
-            dispense_route
+            dispense_route,
+            puff_capacity
         } = req.body;
 
         const current_user_id = req.user && req.user.user_id;
@@ -512,15 +743,35 @@ exports.updateMedicine = async (req, res) => {
         if (!current_user_id) {
             return res.status(401).json({ error: 'Authenticated staff account required' });
         }
+        if (prescription_type !== undefined && prescription_type !== null && prescription_type !== '' &&
+            !['OTC', 'PRESCRIPTION', 'CONTROLLED'].includes(String(prescription_type).toUpperCase())) {
+            throw new Error('Prescription classification must be OTC, PRESCRIPTION, or CONTROLLED.');
+        }
 
         const target = await client.query(
-            'SELECT medicine_id, generic_name, category_id, sub_category_id, dosage_form, base_unit FROM medicines WHERE medicine_id = $1 FOR UPDATE',
+                `SELECT medicine_id, generic_name, category_id, sub_category_id, dosage_form, base_unit,
+                        manufacturer, manufacturer_id, country_code,
+                        units_per_strip, strips_per_inner_box, inner_boxes_per_outer_box,
+                        bottle_size_ml, tube_capacity_g, puff_capacity,
+                        allow_open_package, packaging_verified
+                     FROM medicines WHERE medicine_id = $1 FOR UPDATE`,
             [medicineId]
         );
         if (target.rows.length === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ error: 'Medicine not found' });
         }
+        const hasManufacturerChanges =
+            manufacturer !== undefined || manufacturer_id !== undefined || country_code !== undefined;
+        const manufacturerData = hasManufacturerChanges
+            ? await resolveManufacturer(
+                client,
+                manufacturer_id === undefined ? target.rows[0].manufacturer_id : manufacturer_id,
+                manufacturer === undefined ? target.rows[0].manufacturer : manufacturer,
+                country_code === undefined ? target.rows[0].country_code : country_code,
+                country === undefined ? target.rows[0].country : country
+            )
+            : null;
 
         // Create rejects any matching generic name; update ignores only the
         // row being edited. Existing databases may already contain duplicate
@@ -529,6 +780,9 @@ exports.updateMedicine = async (req, res) => {
         const normalizedName = generic_name === undefined || generic_name === null
             ? normalizedCurrentName
             : String(generic_name).trim();
+        if (generic_name !== undefined && !normalizedName) {
+            throw new Error('Generic name is required.');
+        }
         const genericNameChanged = normalizedName.toLowerCase() !== normalizedCurrentName.toLowerCase();
         if (genericNameChanged && normalizedName) {
             const existing = await client.query(
@@ -543,17 +797,7 @@ exports.updateMedicine = async (req, res) => {
             }
         }
 
-        if (strength) {
-            const normalized = String(strength).trim();
-            if (!normalized) {
-                throw new Error('Strength is required.');
-            }
-            // Accept formats like: 500 mg, 250mg, 5 mL, 100 IU, 10%, 250mg/5mL, 1:1000, etc.
-            const strRegex = /^\d+(?:\.\d+)?\s*(?:%|mg|g|mcg|μ|ug|ml|l|iu|units?|meq|mmol)?(?:\s*\/\s*\d+(?:\.\d+)?\s*(?:%|mg|g|mcg|μ|ug|ml|l|iu|units?|meq|mmol)?)?$/i;
-            if (!strRegex.test(normalized)) {
-                throw new Error('Strength must match standard pharmaceutical formats (e.g., 500 mg, 250mg, 5 mL, 100 IU, 10%).');
-            }
-        }
+        const normalizedStrength = strength === undefined ? undefined : normalizeMedicineStrength(strength);
 
         if (category_id && sub_category_id) {
             const validSub = await client.query('SELECT 1 FROM sub_categories WHERE category_id = $1 AND sub_category_id = $2', [category_id, sub_category_id]);
@@ -569,9 +813,9 @@ exports.updateMedicine = async (req, res) => {
         const nextCategory = category_id === undefined || category_id === null || category_id === ''
             ? currentCategory
             : Number(category_id);
-        const nextSubcategory = sub_category_id === undefined || sub_category_id === null || sub_category_id === ''
+        const nextSubcategory = sub_category_id === undefined
             ? currentSubcategory
-            : Number(sub_category_id);
+            : sub_category_id === null || sub_category_id === '' ? null : Number(sub_category_id);
 
         if (nextCategory !== currentCategory && nextCategory) {
             const cat = await client.query('SELECT status FROM categories WHERE category_id = $1', [nextCategory]);
@@ -620,7 +864,30 @@ exports.updateMedicine = async (req, res) => {
         // 2. Validate packaging / dispensing master data via the shared utility.
         //    Only processes fields that are actually present in the request.
         const packaging = validatePackagingInput(req.body);
-
+        const effectiveMedicine = {
+            ...target.rows[0],
+            ...req.body,
+            ...packaging,
+            dosage_form: req.body.dosage_form || target.rows[0].dosage_form,
+            base_unit: packaging.base_unit || target.rows[0].base_unit,
+            units_per_strip: packaging.units_per_strip === undefined ? target.rows[0].units_per_strip : packaging.units_per_strip,
+            strips_per_inner_box: packaging.strips_per_inner_box === undefined ? target.rows[0].strips_per_inner_box : packaging.strips_per_inner_box,
+            inner_boxes_per_outer_box: packaging.inner_boxes_per_outer_box === undefined ? target.rows[0].inner_boxes_per_outer_box : packaging.inner_boxes_per_outer_box,
+            allow_open_package: packaging.allow_open_package === undefined ? target.rows[0].allow_open_package : packaging.allow_open_package,
+            packaging_verified: packaging.packaging_verified === undefined ? target.rows[0].packaging_verified : packaging.packaging_verified,
+            bottle_size_ml: req.body.bottle_size_ml === undefined ? target.rows[0].bottle_size_ml : req.body.bottle_size_ml,
+            tube_capacity_g: req.body.tube_capacity_g === undefined ? target.rows[0].tube_capacity_g : req.body.tube_capacity_g,
+            puff_capacity: req.body.puff_capacity === undefined ? target.rows[0].puff_capacity : req.body.puff_capacity,
+        };
+        validateAdministrationRoute(effectiveMedicine.dosage_form, packaging.dispense_route);
+        const setupFields = [
+            'dosage_form', 'base_unit', 'units_per_strip', 'strips_per_inner_box',
+            'inner_boxes_per_outer_box', 'bottle_size_ml', 'tube_capacity_g', 'puff_capacity',
+            'dispense_dose', 'dispense_frequency', 'dispense_duration_days',
+        ];
+        if (setupFields.some((field) => req.body[field] !== undefined)) {
+            validateMedicineSetupCompatibility(effectiveMedicine);
+        }
         // Build UPDATE dynamically — only send the fields actually provided.
         // This avoids NOT NULL conflicts on columns the client didn't touch, and
         // keeps parameter indices in sync with the SET clause.
@@ -631,12 +898,18 @@ exports.updateMedicine = async (req, res) => {
         const push = (sql, val) => { setClauses.push(`${sql} = $${idx}`); values.push(val); idx++; };
 
         if (category_id !== undefined && category_id !== null && category_id !== '') push('category_id', Number(category_id));
-        if (sub_category_id !== undefined && sub_category_id !== null && sub_category_id !== '') push('sub_category_id', Number(sub_category_id));
-        if (generic_name !== undefined && generic_name !== null && generic_name !== '') push('generic_name', generic_name);
-        if (brand_name !== undefined && brand_name !== null && brand_name !== '') push('brand_name', brand_name);
-        if (strength !== undefined && strength !== null && strength !== '') push('strength', strength);
+        if (sub_category_id !== undefined) push('sub_category_id', sub_category_id === null || sub_category_id === '' ? null : Number(sub_category_id));
+        if (generic_name !== undefined && generic_name !== null) push('generic_name', normalizedName);
+        if (brand_name !== undefined) push('brand_name', String(brand_name || '').trim() || null);
+        if (normalizedStrength !== undefined) push('strength', normalizedStrength);
         if (dosage_form !== undefined && dosage_form !== null && dosage_form !== '') push('dosage_form', dosage_form);
-        if (manufacturer !== undefined && manufacturer !== null && manufacturer !== '') push('manufacturer', manufacturer);
+        if (drug_class !== undefined) push('drug_class', String(drug_class || '').trim() || null);
+        if (hasManufacturerChanges) {
+            push('manufacturer_id', manufacturerData.manufacturer_id);
+            push('manufacturer', manufacturerData.manufacturer);
+            push('country_code', manufacturerData.country_code);
+            push('country', manufacturerData.country);
+        }
         if (country !== undefined && country !== null && country !== '') push('country', country);
         if (route !== undefined && route !== null && route !== '') push('route', route);
         if (prescription_type !== undefined && prescription_type !== null && prescription_type !== '') push('prescription_type', prescription_type);
@@ -652,6 +925,27 @@ exports.updateMedicine = async (req, res) => {
         if (massValue !== null) push('mass', massValue);
         if (massUnitValue !== null) push('mass_unit', massUnitValue);
         if (image_url !== undefined) push('image_url', image_url || null);
+        if (req.body.bottle_size_ml !== undefined) {
+            const value = req.body.bottle_size_ml === null || req.body.bottle_size_ml === '' ? null : Number(req.body.bottle_size_ml);
+            if (value !== null && (!Number.isFinite(value) || value <= 0)) {
+                throw new Error('Bottle capacity must be a positive number of mL.');
+            }
+            push('bottle_size_ml', value);
+        }
+        if (req.body.tube_capacity_g !== undefined) {
+            const value = req.body.tube_capacity_g === null || req.body.tube_capacity_g === '' ? null : Number(req.body.tube_capacity_g);
+            if (value !== null && (!Number.isFinite(value) || value <= 0)) {
+                throw new Error('Tube capacity must be a positive number of grams.');
+            }
+            push('tube_capacity_g', value);
+        }
+        if (req.body.puff_capacity !== undefined) {
+            const value = req.body.puff_capacity === null || req.body.puff_capacity === '' ? null : Number(req.body.puff_capacity);
+            if (value !== null && (!Number.isInteger(value) || value <= 0)) {
+                throw new Error('Puff capacity must be a positive whole number.');
+            }
+            push('puff_capacity', value);
+        }
                 if (req.body.pronunciation_english !== undefined) push('pronunciation_english', (req.body.pronunciation_english || '').trim() || null);
         if (req.body.pronunciation_amharic !== undefined) push('pronunciation_amharic', (req.body.pronunciation_amharic || '').trim() || null);
 
@@ -672,6 +966,7 @@ exports.updateMedicine = async (req, res) => {
         if (packaging.strips_per_inner_box !== undefined) push('strips_per_inner_box', packaging.strips_per_inner_box || null);
         if (packaging.inner_boxes_per_outer_box !== undefined) push('inner_boxes_per_outer_box', packaging.inner_boxes_per_outer_box || null);
         if (packaging.allow_open_package !== undefined) push('allow_open_package', packaging.allow_open_package);
+        if (packaging.packaging_verified !== undefined) push('packaging_verified', packaging.packaging_verified);
         if (packaging.sell_price_unit !== undefined) push('sell_price_unit', packaging.sell_price_unit || null);
         if (packaging.sell_price_strip !== undefined) push('sell_price_strip', packaging.sell_price_strip || null);
         if (packaging.sell_price_inner_box !== undefined) push('sell_price_inner_box', packaging.sell_price_inner_box || null);
@@ -702,7 +997,30 @@ exports.updateMedicine = async (req, res) => {
             return res.status(404).json({ error: 'Medicine not found' });
         }
         
-        await client.query(`INSERT INTO audit_logs (user_id, action, module, table_name, record_id, new_values, ip_address, user_agent, session_id) VALUES ($1,$2,'MEDICINES',$3,$4,$5,$6,$7,$8)`, [current_user_id, 'MEDICINE_UPDATED', 'medicines', medicineId, JSON.stringify({ generic_name, brand_name, description: `Updated ${generic_name || 'unknown'} ${brand_name || ''}` }), req.ipAddress || null, req.userAgent || null, req.sessionId || null]);
+        const auditedSetup = Object.fromEntries(
+            setupFields.filter((field) => req.body[field] !== undefined).map((field) => [field, req.body[field]])
+        );
+        await client.query(
+            `INSERT INTO audit_logs (user_id, action, module, table_name, record_id, new_values, ip_address, user_agent, session_id)
+             VALUES ($1,$2,'MEDICINES',$3,$4,$5,$6,$7,$8)`,
+            [
+                current_user_id,
+                req.body.packaging_verified === true || req.body.packaging_verified === 'true'
+                    ? 'MEDICINE_SETUP_VERIFIED' : 'MEDICINE_UPDATED',
+                'medicines',
+                medicineId,
+                JSON.stringify({
+                    ...auditedSetup,
+                    generic_name: normalizedName,
+                    brand_name: brand_name === undefined ? undefined : String(brand_name || '').trim() || null,
+                    strength: normalizedStrength,
+                    description: `Updated ${normalizedName || 'unknown'} ${brand_name || ''}`,
+                }),
+                req.ipAddress || null,
+                req.userAgent || null,
+                req.sessionId || null,
+            ]
+        );
 
         await client.query('COMMIT');
 
@@ -718,7 +1036,7 @@ exports.updateMedicine = async (req, res) => {
         // Validation errors (thrown intentionally) → 400 with details.
         // Database / unexpected errors → 500.
         const msg = err?.message || '';
-        if (msg.includes('must be unique') || msg.includes('Strength must match') || msg.includes('must be atleast') || msg.includes('does not match') || msg.includes('Mass must be') || msg.includes('Mass unit must be') || msg.includes('Clinical Text') || msg === 'Strength is required' || msg === 'No fields to update.') {
+        if (msg.includes('must be unique') || msg.includes('Strength must match') || msg.includes('must be atleast') || msg.includes('does not match') || msg.includes('must be a whole number') || msg.startsWith('base_unit must be') || msg.startsWith('strips_per_inner_box requires') || msg.startsWith('inner_boxes_per_outer_box requires') || msg.includes('Mass must be') || msg.includes('Mass unit must be') || msg.includes('Clinical Text') || msg.startsWith('Verified ') || msg.startsWith('Partial dispensing') || msg.startsWith('Generic name is required') || msg.startsWith('Stock base unit') || msg.startsWith('Inner box conversion') || msg.startsWith('Outer box conversion') || msg.startsWith('Package strip and box conversions') || msg.startsWith('Bottle capacity') || msg.startsWith('Tube capacity') || msg.startsWith('Puff capacity') || msg.startsWith('Country of manufacture') || msg.startsWith('Select a valid saved manufacturer') || msg.startsWith('Selected manufacturer') || msg === 'Strength is required' || msg === 'No fields to update.') {
             res.status(400).json({ error: msg, details: msg });
         } else {
             res.status(500).json({ error: 'Server Error', details: msg });
@@ -808,7 +1126,7 @@ exports.setMedicineStatus = async (req, res) => {
  *   1. BEGIN
  *   2. Lock the medicine row
  *   3. Check every historical record that must survive for pharmacy
- *      accountability (sales, resupplies, stock movements, physical counts).
+ *      accountability (sales, resupplies and stock movements).
  *   4. If any exist → ROLLBACK + 409 explaining the medicine must be
  *      deactivated instead of deleted.
  *   5. Safety allows deletion → remove the medicine's batches (which carries
@@ -837,22 +1155,20 @@ exports.hardDeleteMedicine = async (req, res) => {
         /*
          * DEPENDENCY CHECK — historical business records that MUST survive:
          * completed sales, sale items, resupply history, stock movement
-         * history, physical count records. Any reference through a batch of
+         * history. Any reference through a batch of
          * this medicine blocks the permanent delete.
          */
         const depResult = await client.query(`
             SELECT
               (SELECT COUNT(*)::int FROM sale_items si JOIN batches b ON si.batch_id = b.batch_id WHERE b.medicine_id = $1) AS sales,
               (SELECT COUNT(*)::int FROM resupply_items ri JOIN batches b ON ri.batch_id = b.batch_id WHERE b.medicine_id = $1) AS resupplies,
-              (SELECT COUNT(*)::int FROM stock_movements sm JOIN batches b ON sm.batch_id = b.batch_id WHERE b.medicine_id = $1) AS stock_movements,
-              (SELECT COUNT(*)::int FROM physical_count_items pci JOIN batches b ON pci.batch_id = b.batch_id WHERE b.medicine_id = $1) AS physical_counts
+              (SELECT COUNT(*)::int FROM stock_movements sm JOIN batches b ON sm.batch_id = b.batch_id WHERE b.medicine_id = $1) AS stock_movements
         `, [id]);
         const deps = depResult.rows[0] || {};
         const protectedDeps = [
             { key: 'sales', label: 'sales records' },
             { key: 'resupplies', label: 'resupply history' },
             { key: 'stock_movements', label: 'stock movement history' },
-            { key: 'physical_counts', label: 'physical count records' },
         ].filter((d) => Number(deps[d.key] || 0) > 0);
 
         if (protectedDeps.length > 0) {
@@ -956,4 +1272,167 @@ exports.confirmImport = async (req, res) => {
 exports.importTemplate = async (req, res) => {
     const type = String(req.query.type || 'batch').toLowerCase();
     res.json(importService.templateRows[type] || importService.templateRows.batch);
+};
+
+exports.setupTemplate = async (req, res) => {
+    try {
+        const result = await db.query(
+            `SELECT medicine_id, generic_name, brand_name, strength, dosage_form, base_unit,
+                    units_per_strip, strips_per_inner_box, inner_boxes_per_outer_box,
+                    allow_open_package, bottle_size_ml, dispense_dose, dispense_frequency,
+                    dispense_duration_days, tube_capacity_g, puff_capacity, packaging_verified
+             FROM medicines
+             ORDER BY generic_name, medicine_id`
+        );
+        const incomplete = result.rows.filter((medicine) => medicineSetupSpreadsheet.setupIssues(medicine).length > 0);
+        const workbook = await medicineSetupSpreadsheet.buildSetupWorkbook(incomplete);
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', 'attachment; filename="medicine-setup-corrections.xlsx"');
+        res.send(Buffer.from(workbook));
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ error: 'Could not generate the medicine setup template.' });
+    }
+};
+
+const checkSetupImportRows = async (rows, executor, lockRows = false) => {
+    const previewRows = [];
+    const errors = [];
+    for (const row of rows) {
+        const currentResult = await executor.query(
+            `SELECT medicine_id, generic_name, brand_name, strength, dosage_form, base_unit,
+                    units_per_strip, strips_per_inner_box, inner_boxes_per_outer_box,
+                    allow_open_package, bottle_size_ml, dispense_dose, dispense_frequency,
+                    dispense_duration_days, tube_capacity_g, puff_capacity, packaging_verified
+             FROM medicines WHERE medicine_id = $1${lockRows ? ' FOR UPDATE' : ''}`,
+            [row.medicine_id]
+        );
+        const current = currentResult.rows[0];
+        if (!current) {
+            errors.push({ row: row.rowNumber, message: `Medicine ID ${row.medicine_id} does not exist.` });
+            continue;
+        }
+        let changes;
+        try {
+            ({ changes } = medicineSetupSpreadsheet.validateChanges(current, row.values));
+        } catch (error) {
+            errors.push({ row: row.rowNumber, message: error.message });
+            continue;
+        }
+        if (changes.generic_name !== undefined &&
+            changes.generic_name.toLowerCase() !== String(current.generic_name || '').toLowerCase()) {
+            const duplicate = await executor.query(
+                `SELECT medicine_id FROM medicines
+                 WHERE LOWER(TRIM(generic_name)) = LOWER(TRIM($1::text)) AND medicine_id <> $2`,
+                [changes.generic_name, row.medicine_id]
+            );
+            if (duplicate.rows.length) {
+                errors.push({ row: row.rowNumber, message: 'Generic name already belongs to another medicine.' });
+                continue;
+            }
+        }
+        previewRows.push({
+            row: row.rowNumber,
+            medicine_id: row.medicine_id,
+            medicine_name: `${current.generic_name || 'Unnamed'} ${current.strength || ''}`.trim(),
+            changes: Object.keys(changes),
+        });
+    }
+    return { rows: previewRows, errors };
+};
+
+exports.previewSetupImport = async (req, res) => {
+    let rows;
+    try {
+        rows = await medicineSetupSpreadsheet.readSetupWorkbook(req.body);
+    } catch (error) {
+        return res.status(400).json({ error: error.message || 'Upload a valid Excel .xlsx file.' });
+    }
+    try {
+        const preview = await checkSetupImportRows(rows, db);
+        res.json(preview);
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ error: 'Could not validate this spreadsheet.' });
+    }
+};
+
+exports.confirmSetupImport = async (req, res) => {
+    const client = await db.getClient();
+    let transactionStarted = false;
+    try {
+        const rows = await medicineSetupSpreadsheet.readSetupWorkbook(req.body);
+        const userId = req.user?.user_id;
+        if (!userId) {
+            return res.status(401).json({ error: 'Authenticated staff account required.' });
+        }
+        await client.query('BEGIN');
+        transactionStarted = true;
+        const preview = await checkSetupImportRows(rows, client, true);
+        if (preview.errors.length) {
+            await client.query('ROLLBACK');
+            transactionStarted = false;
+            return res.status(400).json({ error: 'Fix spreadsheet validation issues before applying.', errors: preview.errors });
+        }
+
+        for (const row of rows) {
+            const currentResult = await client.query(
+                `SELECT medicine_id, generic_name, brand_name, strength, dosage_form, base_unit,
+                        units_per_strip, strips_per_inner_box, inner_boxes_per_outer_box,
+                        allow_open_package, bottle_size_ml, dispense_dose, dispense_frequency,
+                        dispense_duration_days, tube_capacity_g, puff_capacity, packaging_verified
+                 FROM medicines WHERE medicine_id = $1 FOR UPDATE`,
+                [row.medicine_id]
+            );
+            const current = currentResult.rows[0];
+            const { changes } = medicineSetupSpreadsheet.validateChanges(current, row.values);
+            if (changes.generic_name !== undefined &&
+                changes.generic_name.toLowerCase() !== String(current.generic_name || '').toLowerCase()) {
+                const duplicate = await client.query(
+                    `SELECT medicine_id FROM medicines
+                     WHERE LOWER(TRIM(generic_name)) = LOWER(TRIM($1::text)) AND medicine_id <> $2`,
+                    [changes.generic_name, row.medicine_id]
+                );
+                if (duplicate.rows.length) throw new Error(`Medicine ID ${row.medicine_id}: generic name already belongs to another medicine.`);
+            }
+            const fields = Object.keys(changes).filter((field) => medicineSetupSpreadsheet.EDITABLE_FIELDS.includes(field));
+            const values = fields.map((field) => changes[field]);
+            const assignments = fields.map((field, index) => `${field} = $${index + 1}`);
+            assignments.push('updated_at = CURRENT_TIMESTAMP');
+            values.push(row.medicine_id);
+            await client.query(
+                `UPDATE medicines SET ${assignments.join(', ')} WHERE medicine_id = $${values.length}`,
+                values
+            );
+            await client.query(
+                `INSERT INTO audit_logs (user_id, action, module, table_name, record_id, new_values, ip_address, user_agent, session_id)
+                 VALUES ($1, $2, 'MEDICINES', 'medicines', $3, $4, $5, $6, $7)`,
+                [
+                    userId,
+                    changes.packaging_verified === true ? 'MEDICINE_SETUP_VERIFIED' : 'MEDICINE_UPDATED',
+                    row.medicine_id,
+                    JSON.stringify(changes),
+                    req.ipAddress || null,
+                    req.userAgent || null,
+                    req.sessionId || null,
+                ]
+            );
+        }
+        await client.query('COMMIT');
+        transactionStarted = false;
+        rows.forEach((row) => enqueueMedicineCheck(row.medicine_id));
+        res.json({ updated: rows.length });
+    } catch (error) {
+        if (transactionStarted) {
+            try { await client.query('ROLLBACK'); } catch (rollbackError) { console.error(rollbackError); }
+        }
+        console.error(error);
+        const status = error.code ? 500 : 400;
+        res.status(status).json({
+            error: status === 400 ? 'Could not apply medicine corrections.' : 'Medicine corrections could not be saved.',
+            details: status === 400 ? error.message || 'Unknown spreadsheet error.' : undefined,
+        });
+    } finally {
+        client.release();
+    }
 };

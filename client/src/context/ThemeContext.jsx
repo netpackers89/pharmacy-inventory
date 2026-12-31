@@ -52,7 +52,7 @@ const getInitialTheme = () => {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved === 'light' || saved === 'dark') return saved;
   } catch (_) { /* storage unavailable */ }
-  return prefersDark() ? 'dark' : 'light';
+  return null;
 };
 
 export const ThemeProvider = ({ children }) => {
@@ -70,10 +70,11 @@ export const ThemeProvider = ({ children }) => {
   }, []);
 
   const palette = getPalette(paletteId);
-  // "System Default" and a dark palette both resolve to dark automatically.
+  // An explicit header toggle overrides fixed palettes. System mode follows
+  // the OS until the user toggles it manually.
   const theme = palette.mode === 'auto'
-    ? (systemDark ? 'dark' : 'light')
-    : palette.mode;
+    ? (manualTheme || (systemDark ? 'dark' : 'light'))
+    : (manualTheme || palette.mode);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -88,6 +89,8 @@ export const ThemeProvider = ({ children }) => {
   const setPalette = useCallback((id) => {
     if (!PALETTE_IDS.has(id)) return;
     setPaletteId(id);
+    setManualTheme(null);
+    try { localStorage.removeItem(STORAGE_KEY); } catch (_) { /* ignore */ }
     try { localStorage.setItem(PALETTE_KEY, id); } catch (_) { /* ignore */ }
   }, []);
 

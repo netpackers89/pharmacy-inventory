@@ -1,42 +1,109 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import './Drugs.css';
 import { Plus, Sparkles, Edit, Search, Check, Download, Pill as PillIcon, Loader2, BookOpen, LayoutGrid, List as ListIcon, Trash2, Filter, MoreVertical, Eye, ShoppingCart, Power, PowerOff, PackagePlus } from 'lucide-react';
-import { medicinesAPI, suppliersAPI, aiAPI, categoriesAPI } from '../services/api';
+import { medicinesAPI, aiAPI, categoriesAPI } from '../services/api';
 import { MedicineLearnModal } from '../components/MedicineLearnModal';
 import { MedicineDeleteModal } from '../components/MedicineDeleteModal';
 import { MedicineImage } from '../components/MedicineImage';
+import { CountrySelect, getCountryCode, getCountryName } from '../components/CountrySelect';
 import { PronunciationSpeaker } from '../components/PronunciationSpeaker';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useGuestGuard } from '../hooks/useGuestGuard';
 import { downloadCsv } from '../utils/csv';
 import { getStockStatus, fmtExpiry } from '../utils/stockStatus';
+import { administrationRoutesForForm, defaultAdministrationRouteForForm, defaultUnitsPerPackageForForm } from '../utils/medicineSetup';
 import { TableSkeleton, EmptyState, ErrorState } from '../components/Feedback';
 import { Pagination } from '../components/ui';
 import { socket } from '../services/socket';
 
 const VIEW_PREF_KEY = 'pharm_drug_view';
 const DOSAGE_FORMS = ['Solid', 'Liquid', 'Semi-solid', 'Other'];
-const normalizeDosageForm = (value) => {
-  const form = String(value || '').toLowerCase();
-  if (/tablet|capsule|powder|patch|lozenge/.test(form)) return 'Solid';
-  if (/syrup|solution|suspension|drops|spray/.test(form)) return 'Liquid';
-  if (/cream|ointment|gel|lotion/.test(form)) return 'Semi-solid';
-  return 'Other';
+const DOSAGE_FORM_OPTIONS = [
+  'Tablet', 'Effervescent tablet', 'Capsule', 'Suppository', 'Powder', 'Starch', 'Patch', 'Lozenge', 'Sachet',
+  'Syrup', 'Suspension', 'Solution', 'Drops', 'Eye drops', 'Ear drops', 'Spray',
+  'Cream', 'Ointment', 'Gel', 'Lotion', 'Paste', 'Inhaler', 'Injection',
+  'Vial', 'Ampoule', 'Other',
+];
+const ADMINISTRATION_ROUTES = [
+  { code: 'PO', label: 'Oral', legacy: 'Oral' },
+  { code: 'SL', label: 'Sublingual', legacy: 'Sublingual' },
+  { code: 'BU', label: 'Buccal', legacy: 'Oral' },
+  { code: 'IV', label: 'Intravenous', legacy: 'IV' },
+  { code: 'IM', label: 'Intramuscular', legacy: 'IM' },
+  { code: 'SC', label: 'Subcutaneous', legacy: 'Subcutaneous' },
+  { code: 'TOP', label: 'Topical', legacy: 'Topical' },
+  { code: 'OPH', label: 'Ophthalmic', legacy: 'Ophthalmic' },
+  { code: 'OD', label: 'Right eye', legacy: 'Ophthalmic' },
+  { code: 'OS', label: 'Left eye', legacy: 'Ophthalmic' },
+  { code: 'OU', label: 'Both eyes', legacy: 'Ophthalmic' },
+  { code: 'OTIC', label: 'Otic', legacy: 'Otic' },
+  { code: 'AD', label: 'Right ear', legacy: 'Otic' },
+  { code: 'AS', label: 'Left ear', legacy: 'Otic' },
+  { code: 'AU', label: 'Both ears', legacy: 'Otic' },
+  { code: 'PR', label: 'Rectal', legacy: 'Rectal' },
+  { code: 'PV', label: 'Vaginal', legacy: 'Vaginal' },
+  { code: 'INH', label: 'Inhalation', legacy: 'Inhalation' },
+];
+const legacyRouteCode = (route) => ({
+  oral: 'PO',
+  iv: 'IV',
+  im: 'IM',
+  subcutaneous: 'SC',
+  topical: 'TOP',
+  inhalation: 'INH',
+  sublingual: 'SL',
+  rectal: 'PR',
+  vaginal: 'PV',
+  ophthalmic: 'OPH',
+  otic: 'OTIC',
+})[String(route || '').toLowerCase()] || '';
+const hasStripPackaging = (form) => /tablet|capsule|suppository/i.test(form || '');
+const getInventoryUnit = (form) => {
+  const value = String(form || '').toLowerCase();
+  if (value.includes('tablet')) return 'TABLET';
+  if (value.includes('capsule')) return 'CAPSULE';
+  if (value.includes('suppository')) return 'PIECE';
+  if (/syrup|suspension|solution|drops?/.test(value)) return 'BOTTLE';
+  if (/lotion/.test(value)) return 'BOTTLE';
+  if (/cream|ointment|gel|paste/.test(value)) return 'TUBE';
+  if (value === 'inhaler') return 'UNIT';
+  if (value === 'injection') return 'VIAL';
+  if (/sachet|powder|starch/.test(value)) return 'SACHET';
+  if (value === 'vial') return 'VIAL';
+  if (value === 'ampoule') return 'AMPOULE';
+  return '';
 };
+const getInventoryUnitOptions = (form) => {
+  const value = String(form || '').toLowerCase();
+  if (value === 'injection') return ['VIAL', 'AMPOULE', 'INJECTION'];
+  const inventoryUnit = getInventoryUnit(form);
+  return inventoryUnit ? [inventoryUnit] : BASE_UNIT_OPTIONS.map((unit) => unit.value);
+};
+const getInventoryUnitLabel = (form, unit) => {
+  if (String(unit || '').toUpperCase() === 'PIECE' && /suppository/i.test(form || '')) return 'suppository';
+  return BASE_UNIT_OPTIONS.find((option) => option.value === unit)?.label || String(unit || '').toLowerCase();
+};
+const getInventoryUnitPlural = (form, unit) => {
+  const label = getInventoryUnitLabel(form, unit);
+  return label === 'suppository' ? 'suppositories' : `${label}s`;
+};
+const isLiquidDosageForm = (form) => /syrup|suspension|solution/i.test(form || '');
+const isDropDosageForm = (form) => /drops?/i.test(form || '');
+const isTopicalDosageForm = (form) => /cream|ointment|gel|lotion|paste/i.test(form || '');
 
 /*
  * Inventory base units — the smallest unit stock is counted in.
  * These values MUST match server/src/utils/packaging.js (BASE_UNITS):
- * the backend derives the same value from the dosage form when the pharmacist
- * leaves this on "Auto-detect", and every stock/POS calculation counts in it.
+ * the medicine form requires an explicit unit and the backend validates it
+ * against this set; every stock/POS calculation counts in it.
  */
 const BASE_UNIT_OPTIONS = [
-  { value: '', label: 'Auto-detect from dosage form' },
   { value: 'TABLET', label: 'tablet' },
   { value: 'CAPSULE', label: 'capsule' },
   { value: 'BOTTLE', label: 'bottle' },
   { value: 'TUBE', label: 'tube' },
+  { value: 'JAR', label: 'jar' },
   { value: 'VIAL', label: 'vial' },
   { value: 'AMPOULE', label: 'ampoule' },
   { value: 'INJECTION', label: 'injection' },
@@ -96,14 +163,13 @@ const CardMenu = ({ items }) => {
   );
 };
 
-export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImport, editMedicineId, onConsumeEditMedicine }) => {
+export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImport, onRequestResupply, editMedicineId, onConsumeEditMedicine, openRegistration, onConsumeOpenRegistration }) => {
   const { user, isGuest } = useAuth();
   const isAdmin = String(user?.role || '').toUpperCase() === 'ADMIN';
   const { toast } = useToast();
   const guard = useGuestGuard();
 
   const [medicines, setMedicines] = useState([]);
-  const [suppliers, setSuppliers] = useState([]);
   const [categories, setCategories] = useState([]);
   const [subcategories, setSubcategories] = useState([]);
   const [searchInput, setSearchInput] = useState('');
@@ -115,8 +181,8 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
   const [limit, setLimit] = useState(18);
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
-  const [sortBy, setSortBy] = useState('generic_name');
-  const [sortOrder, setSortOrder] = useState('asc');
+  const [sortBy, setSortBy] = useState('created_date');
+  const [sortOrder, setSortOrder] = useState('desc');
 
   /* Card / table view preference persists per browser. */
   const [viewMode, setViewMode] = useState(() => localStorage.getItem(VIEW_PREF_KEY) || 'cards');
@@ -132,7 +198,7 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
   const [aiLoading, setAiLoading] = useState(false);
   const [aiNotice, setAiNotice] = useState(null);
   const [savingMedicine, setSavingMedicine] = useState(false);
-  const [addInitialStock, setAddInitialStock] = useState(false);
+  const [initialStockBarcode, setInitialStockBarcode] = useState('');
 
   /* Extra filters popover toggle (category, subcategory, dosage, route, rx) */
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -178,13 +244,25 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
     generic_name: '',
     brand_name: '',
     strength: '',
-    dosage_form: 'Solid',
+    dosage_form: '',
+    dispense_route: 'PO',
+    drug_class: '',
     base_unit: '',
+    units_per_strip: '',
+    strips_per_inner_box: '',
+    inner_boxes_per_outer_box: '',
+    allow_open_package: false,
+    packaging_verified: false,
+    manufacturer_id: '',
     manufacturer: '',
     country: '',
+    country_code: '',
     image_url: '',
+    bottle_size_ml: '',
+    tube_capacity_g: '',
+    puff_capacity: '',
     route: 'Oral',
-    prescription_type: 'OTC',
+    prescription_type: '',
     category_id: '',
     sub_category_id: '',
     mass: '',
@@ -197,20 +275,17 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
     side_effects: '',
     warnings: '',
     storage_conditions: '',
-    initial_stock: {
-      supplier_id: '',
-      batch_number: '',
-      expiry_date: '',
-      quantity: '',
-      buy_price: '',
-      sell_price: '',
-      barcode: '',
-      qr_code: '',
-      abc_category: '',
-      ven_category: '',
-      user_id: user?.id || 1
-    }
   };
+
+  useEffect(() => {
+    if (!openRegistration || isGuest) return;
+    setFormData(initialForm);
+    setIsEditMode(false);
+    setEditId(null);
+    setInitialStockBarcode('');
+    setIsModalOpen(true);
+    onConsumeOpenRegistration?.();
+  }, [openRegistration, isGuest]);
 
   const [formData, setFormData] = useState(initialForm);
 
@@ -251,10 +326,6 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
   }, [filterParams, page, limit, sortBy, sortOrder, liveTick]);
 
   useEffect(() => {
-    // Operational dropdowns: ACTIVE suppliers and ACTIVE categories only.
-    // (Inactive master records must not be selectable for new transactions;
-    // historical records keep their real references in the database.)
-    suppliersAPI.getAll({ status: 'ACTIVE' }).then(res => setSuppliers(Array.isArray(res.data) ? res.data : [])).catch(() => {});
     // getActive returns ACTIVE categories each containing ONLY their ACTIVE
     // subcategories — the composite availability rule is enforced server-side.
     categoriesAPI.getActive().then(res => setCategories(Array.isArray(res.data) ? res.data : [])).catch(() => {});
@@ -333,13 +404,8 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
     setFormData(prev => ({
       ...initialForm,
       generic_name: prev.generic_name,
-      initial_stock: {
-        ...initialForm.initial_stock,
-        barcode: prefillCode,
-        qr_code: prefillCode,
-      },
     }));
-    setAddInitialStock(true);
+    setInitialStockBarcode(prefillCode);
     setIsEditMode(false);
     setEditId(null);
     setIsModalOpen(true);
@@ -428,7 +494,7 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
 
   const handleOpenAddModal = () => {
     setFormData(initialForm);
-    setAddInitialStock(false);
+    setInitialStockBarcode('');
     setIsEditMode(false);
     setEditId(null);
     setIsModalOpen(true);
@@ -439,13 +505,25 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
       generic_name: med.generic_name || '',
       brand_name: med.brand_name || '',
       strength: med.strength || '',
-      dosage_form: normalizeDosageForm(med.dosage_form),
+      dosage_form: med.dosage_form || '',
+      dispense_route: med.dispense_route || legacyRouteCode(med.route) || defaultAdministrationRouteForForm(med.dosage_form),
+      drug_class: med.drug_class || '',
       base_unit: med.base_unit || '',
+      manufacturer_id: med.manufacturer_id || '',
       manufacturer: med.manufacturer || '',
       country: med.country || '',
+      country_code: med.country_code || getCountryCode(med.country),
       image_url: med.image_url || '',
+      bottle_size_ml: med.bottle_size_ml ?? '',
+      tube_capacity_g: med.tube_capacity_g ?? '',
+      puff_capacity: med.puff_capacity ?? '',
+      units_per_strip: med.units_per_strip ?? '',
+      strips_per_inner_box: med.strips_per_inner_box ?? '',
+      inner_boxes_per_outer_box: med.inner_boxes_per_outer_box ?? '',
+      allow_open_package: med.allow_open_package === true || med.allow_open_package === 'true',
+      packaging_verified: med.packaging_verified === true,
       route: med.route || 'Oral',
-      prescription_type: med.prescription_type || 'OTC',
+      prescription_type: med.prescription_type || '',
       category_id: med.category_id || '',
       sub_category_id: med.sub_category_id || '',
       _assignedCategoryName: med.category_name || '',
@@ -459,12 +537,26 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
       side_effects: med.side_effects || '',
       warnings: med.warnings || '',
       storage_conditions: med.storage_conditions || '',
-      initial_stock: { supplier_id: '', batch_number: '', expiry_date: '', quantity: '', buy_price: '', sell_price: '', barcode: '', qr_code: '', abc_category: '', ven_category: '', user_id: user?.id || 1 }
     });
-    setAddInitialStock(false);
+    setInitialStockBarcode('');
     setIsEditMode(true);
     setEditId(med.medicine_id);
     setIsModalOpen(true);
+  };
+
+  const handleOpenCompleteEditModal = async (med) => {
+    const medicineId = med?.medicine_id ?? med?.id;
+    if (!medicineId) {
+      toast.error('Unable to identify this medicine for editing.');
+      return;
+    }
+    try {
+      const response = await medicinesAPI.getById(String(medicineId));
+      if (response?.data) handleOpenEditModal(response.data);
+      else toast.error('Unable to load the complete medicine record.');
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Unable to load this medicine for editing.');
+    }
   };
 
   /*
@@ -522,51 +614,48 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
   const handleSubmitForm = async (e) => {
     e.preventDefault();
     if (savingMedicine) return; // duplicate-submission guard
+    const shouldReceiveStock = !isEditMode && e.nativeEvent.submitter?.value === 'save-receive-stock';
 
     // Frontend validation mirrors backend rules.
     if (!formData.generic_name.trim() || !formData.strength.trim()) {
       toast.warning('Generic name and strength are required.');
       return;
     }
-
-    // Mass (weight) — optional, but when provided it must be a positive number
-    // with a valid unit. Kept strictly inside the Add/Edit medicine form.
-    const MASS_UNITS = ['mg', 'g', 'kg', 'mcg', 'μg', 'ug'];
-    if (formData.mass !== '' && formData.mass !== null && formData.mass !== undefined) {
-      const m = Number(formData.mass);
-      if (!Number.isFinite(m) || m <= 0) {
-        toast.warning('Mass (weight) must be a positive number.');
-        return;
-      }
-      if (!MASS_UNITS.includes(formData.mass_unit)) {
-        toast.warning('Please select a valid mass unit.');
-        return;
-      }
+    if (!formData.category_id) {
+      toast.warning('Select a category before saving this medicine.');
+      return;
     }
-
+    if (!formData.base_unit) {
+      toast.warning('Select the inventory unit used to count this medicine.');
+      return;
+    }
     setSavingMedicine(true);
     try {
       const payload = { ...formData };
       // These fields are only UI state and must never be sent as medicine data.
       delete payload._assignedCategoryName;
       delete payload.user_id;
+      delete payload.packaging_verified;
       payload.generic_name = formData.generic_name.trim();
       payload.strength = formData.strength.trim();
       payload.category_id = formData.category_id || null;
       payload.sub_category_id = formData.sub_category_id || null;
-
+      payload.manufacturer_id = formData.manufacturer_id || null;
+      payload.country_code = formData.country_code || null;
+      payload.country = getCountryName(formData.country_code) || formData.country || null;
       if (isEditMode) {
-        delete payload.initial_stock;
         await medicinesAPI.update(String(editId), payload);
         toast.success('Drug updated successfully.');
       } else {
-        if (!addInitialStock) {
-          delete payload.initial_stock;
-        } else {
-          payload.initial_stock.user_id = user?.id || 1;
-        }
-        await medicinesAPI.create(payload);
+        const response = await medicinesAPI.create(payload);
         toast.success('Drug registered successfully.');
+        if (shouldReceiveStock) {
+          if (response?.data?.medicine_id && onRequestResupply) {
+            onRequestResupply(response.data.medicine_id, initialStockBarcode, true);
+          } else {
+            toast.warning('Medicine registered. Open Inventory to receive its first stock batch.');
+          }
+        }
       }
       setIsModalOpen(false);
       fetchMedicines();
@@ -595,7 +684,6 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
     notify: toast,
   });
 
-  const routes = ['Oral', 'IV', 'IM', 'Subcutaneous', 'Topical', 'Inhalation', 'Sublingual', 'Rectal', 'Ophthalmic', 'Otic'];
 
   /* Subcategories for the FILTER row (independent from the form's list) */
   const filterSubcategories = useMemo(() => {
@@ -633,7 +721,7 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
           </button>
           <button className="btn btn-primary" onClick={() => guard(handleOpenAddModal)}>
             <PackagePlus size={16} />
-            Add New Drug
+            Register medicine
           </button>
         </div>
       </div>
@@ -880,7 +968,7 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
                         items={[
                           { key: 'view', label: 'View Details', icon: <Eye size={14} />, onClick: () => setLearnMedId(med.medicine_id) },
                           { key: 'sell', label: 'Sell in POS', icon: <ShoppingCart size={14} />, onClick: () => guard(() => onOpenPOS && onOpenPOS(med)) },
-                          { key: 'edit', label: 'Edit Medicine', icon: <Edit size={14} />, onClick: () => guard(() => handleOpenEditModal(med)) },
+                          { key: 'edit', label: 'Edit Medicine', icon: <Edit size={14} />, onClick: () => guard(() => handleOpenCompleteEditModal(med)) },
                           isAdmin && {
                             key: 'status',
                             label: med.status === 'ACTIVE' ? 'Deactivate' : 'Activate',
@@ -937,7 +1025,7 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
                         <button className="btn btn-secondary btn-sm" onClick={() => setLearnMedId(med.medicine_id)}>
                           <BookOpen size={13} /> View
                         </button>
-                        <button className="btn btn-secondary btn-sm" onClick={() => guard(() => handleOpenEditModal(med))}>
+                        <button className="btn btn-secondary btn-sm" onClick={() => guard(() => handleOpenCompleteEditModal(med))}>
                           <Edit size={13} /> Edit
                         </button>
                       </td>
@@ -975,7 +1063,7 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
                     <button className="btn btn-secondary btn-sm" onClick={() => setLearnMedId(med.medicine_id)}>
                       <BookOpen size={13} /> View
                     </button>
-                    <button className="btn btn-secondary btn-sm" onClick={() => guard(() => handleOpenEditModal(med))}>
+                    <button className="btn btn-secondary btn-sm" onClick={() => guard(() => handleOpenCompleteEditModal(med))}>
                       <Edit size={13} /> Edit
                     </button>
                   </div>
@@ -1030,27 +1118,44 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
         <MedicineLearnModal
           medicineId={learnMedId}
           onClose={() => setLearnMedId(null)}
-          onEdit={(med) => { setLearnMedId(null); handleOpenEditModal(med); }}
+          onEdit={(med) => { setLearnMedId(null); handleOpenCompleteEditModal(med); }}
           onDeleteRequest={(med) => { setLearnMedId(null); handleRequestDelete(med); }}
           onStatusChanged={() => fetchMedicines()}
           onSell={(med) => guard(() => onOpenPOS && onOpenPOS(med))}
-          onResupply={() => { setLearnMedId(null); onNavigateImport && onNavigateImport(); }}
+          onResupply={(med) => {
+            setLearnMedId(null);
+            if (med?.medicine_id && onRequestResupply) onRequestResupply(med.medicine_id);
+          }}
         />
       )}
 
       {/* ── ADD / EDIT MODAL ── */}
       {isModalOpen && (
         <div className="modal-overlay">
-          <div className="modal-card" style={{ maxWidth: '820px' }}>
+          <div className="modal-card medicine-form-modal">
             <div className="modal-header">
-              <h2>{isEditMode ? 'Edit Medicine' : 'Register New Medicine'}</h2>
+              <div>
+                <h2>{isEditMode ? 'Edit Medicine' : 'Register Medicine'}</h2>
+                {!isEditMode && <p className="form-hint">Step 1 of 2 · Save the medicine first; stock is received separately.</p>}
+              </div>
               <button type="button" className="modal-close-btn" onClick={() => !savingMedicine && setIsModalOpen(false)} disabled={savingMedicine} aria-label="Close">×</button>
             </div>
 
             <form onSubmit={handleSubmitForm}>
+              <div className="medicine-live-preview" aria-live="polite">
+                <MedicineImage
+                  className="medicine-live-preview__image"
+                  src={formData.image_url}
+                  alt={formData.brand_name || formData.generic_name || 'Medicine preview'}
+                />
+                <div>
+                  <strong>{formData.brand_name || formData.generic_name || 'Medicine preview'}</strong>
+                  <span>{[formData.generic_name, formData.strength, formData.dosage_form].filter(Boolean).join(' · ') || 'Image and medicine details preview as you type'}</span>
+                </div>
+              </div>
               {/* SECTION A – Basic Info */}
               <div className="drug-section">
-                <h3 className="drug-section-title">Section A — Medicine Identification</h3>
+                <h3 className="drug-section-title">Medicine identification</h3>
                 <div className="form-grid">
                   <div className="form-group">
                     <label>Generic Name (Active Ingredient) *</label>
@@ -1058,24 +1163,9 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
                       onChange={e => setFormData({ ...formData, generic_name: e.target.value })} placeholder="e.g. Paracetamol" />
                   </div>
                   <div className="form-group">
-                    <label>Brand Name *</label>
-                    <input required type="text" className="form-control" value={formData.brand_name}
+                    <label>Brand name</label>
+                    <input type="text" className="form-control" value={formData.brand_name}
                       onChange={e => setFormData({ ...formData, brand_name: e.target.value })} placeholder="e.g. Panadol" />
-                                    </div>
-                  <div className="form-group form-group--wide">
-                    <label>Pronunciation</label>
-                    <div className="pron-grid">
-                      <div>
-                        <input type="text" className="form-control" aria-label="English pronunciation" value={formData.pronunciation_english}
-                          onChange={e => setFormData({ ...formData, pronunciation_english: e.target.value })} placeholder="Example: Nor-ETH-is-te-rone" />
-                        <span className="form-hint">Optional. Write the pronunciation the way you want the system to read it.</span>
-                      </div>
-                      <div>
-                        <input type="text" className="form-control" aria-label="Amharic pronunciation" value={formData.pronunciation_amharic}
-                          onChange={e => setFormData({ ...formData, pronunciation_amharic: e.target.value })} placeholder="Example: ኖሬቲስቴሮን" />
-                        <span className="form-hint">Optional. Enter the Amharic pronunciation you want the system to read.</span>
-                      </div>
-                    </div>
                   </div>
                   <div className="form-group">
                     <label>Strength / Concentration *</label>
@@ -1083,82 +1173,158 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
                       onChange={e => setFormData({ ...formData, strength: e.target.value })} />
                   </div>
                   <div className="form-group">
-                    <label>Mass / Weight</label>
-                    <div style={{ display: 'flex', gap: '0.4rem' }}>
-                      <input type="number" min="0" step="0.001" className="form-control" placeholder="e.g. 500"
-                        value={formData.mass}
-                        onChange={e => setFormData({ ...formData, mass: e.target.value })} />
-                      <select className="form-control" style={{ maxWidth: '88px', flexShrink: 0 }} value={formData.mass_unit}
-                        onChange={e => setFormData({ ...formData, mass_unit: e.target.value })}>
-                        <option value="mg">mg</option>
-                        <option value="g">g</option>
-                        <option value="kg">kg</option>
-                        <option value="mcg">mcg</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div className="form-group">
                     <label>Dosage Form *</label>
                     <select required className="form-control" value={formData.dosage_form}
-                      onChange={e => setFormData({ ...formData, dosage_form: e.target.value })}>
-                      {DOSAGE_FORMS.map(f => <option key={`form-${f}`} value={f}>{f}</option>)}
+                      disabled={isEditMode && Boolean(formData.base_unit)}
+                      onChange={e => {
+                        const dosageForm = e.target.value;
+                        setFormData({
+                          ...formData,
+                          dosage_form: dosageForm,
+                          base_unit: getInventoryUnit(dosageForm),
+                          dispense_route: defaultAdministrationRouteForForm(dosageForm),
+                          route: ADMINISTRATION_ROUTES.find((route) => route.code === defaultAdministrationRouteForForm(dosageForm))?.legacy || '',
+                          units_per_strip: hasStripPackaging(dosageForm) ? String(defaultUnitsPerPackageForForm(dosageForm)) : '',
+                          strips_per_inner_box: '',
+                          inner_boxes_per_outer_box: '',
+                          allow_open_package: false,
+                          packaging_verified: false,
+                          bottle_size_ml: '',
+                          tube_capacity_g: '',
+                          puff_capacity: '',
+                        });
+                      }}>
+                      <option value="">Select form</option>
+                      {formData.dosage_form && !DOSAGE_FORM_OPTIONS.includes(formData.dosage_form) && (
+                        <option value={formData.dosage_form}>{formData.dosage_form}</option>
+                      )}
+                      {DOSAGE_FORM_OPTIONS.map(form => <option key={`form-${form}`} value={form}>{form}</option>)}
                     </select>
+                    {isEditMode && formData.base_unit && (
+                      <span className="form-hint">Dosage form is fixed after registration to protect existing stock and sales history.</span>
+                    )}
                   </div>
                   <div className="form-group">
-                    <label>Base Unit (inventory unit)</label>
-                    <select className="form-control" value={formData.base_unit || ''}
+                    <label>Inventory unit *</label>
+                    <select required className="form-control" value={formData.base_unit || ''}
+                      disabled={isEditMode && Boolean(formData.base_unit)}
                       onChange={e => setFormData({ ...formData, base_unit: e.target.value })}>
-                      {BASE_UNIT_OPTIONS.map(u => (
-                        <option key={`base-unit-${u.value || 'auto'}`} value={u.value}>{u.label}</option>
+                      <option value="">Select the unit you count in</option>
+                      {formData.base_unit && !getInventoryUnitOptions(formData.dosage_form).includes(formData.base_unit) && (
+                        <option value={formData.base_unit}>{formData.base_unit.toLowerCase()} (existing)</option>
+                      )}
+                      {BASE_UNIT_OPTIONS.filter((unit) => getInventoryUnitOptions(formData.dosage_form).includes(unit.value)).map(u => (
+                        <option key={`base-unit-${u.value || 'auto'}`} value={u.value}>
+                          {getInventoryUnitLabel(formData.dosage_form, u.value)}
+                        </option>
                       ))}
                     </select>
                     <span className="form-hint">
-                      The unit stock is counted in (e.g. Amoxicillin 500 mg → capsule).
-                      Leave on “Auto-detect” and the server derives it from the dosage form.
+                      Stock is counted in this unit (for example, capsule, bottle, or tube). It is fixed after registration.
                     </span>
                   </div>
-                  <div className="form-group">
-                    <label>Manufacturer / Brand Owner *</label>
-                    <input required type="text" className="form-control" value={formData.manufacturer}
-                      onChange={e => setFormData({ ...formData, manufacturer: e.target.value })} placeholder="e.g. GSK" />
-                  </div>
-                  <div className="form-group">
-                    <label>Country of Manufacture</label>
-                    <input type="text" className="form-control" value={formData.country}
-                      onChange={e => setFormData({ ...formData, country: e.target.value })} placeholder="e.g. Ethiopia" />
-                  </div>
+                </div>
+              </div>
+
+              <div className="drug-section outlined">
+                <h3 className="drug-section-title">Manufacturer information</h3>
+                <div className="form-grid">
+                  <label className="form-group">
+                    Manufacturer name
+                    <input
+                      type="text"
+                      className="form-control"
+                      maxLength="150"
+                      value={formData.manufacturer || ''}
+                      onChange={(event) => setFormData((current) => ({
+                        ...current,
+                        manufacturer_id: '',
+                        manufacturer: event.target.value,
+                      }))}
+                      placeholder="Enter manufacturer name (optional)"
+                    />
+                  </label>
+                  <CountrySelect
+                    countryCode={formData.country_code}
+                    legacyCountry={formData.country}
+                    label="Country of manufacture (optional)"
+                    onChange={(country_code) =>
+                      setFormData((current) => ({
+                        ...current,
+                        country_code,
+                        country: getCountryName(country_code),
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="drug-section outlined">
+                <h3 className="drug-section-title">Other medicine information</h3>
+                <div className="form-grid">
                   <div className="form-group">
                     <label>Medicine Image URL</label>
                     <input type="url" className="form-control" value={formData.image_url || ''}
                       onChange={e => setFormData({ ...formData, image_url: e.target.value })} placeholder="https://…/augmentin.jpg" />
                   </div>
+                  <div className="form-group form-group--wide">
+                    <label>Pronunciation (English)</label>
+                    <input type="text" className="form-control" value={formData.pronunciation_english}
+                      onChange={e => setFormData({ ...formData, pronunciation_english: e.target.value })}
+                      placeholder="Example: Nor-ETH-is-te-rone" />
+                  </div>
+                  <div className="form-group form-group--wide">
+                    <label>Pronunciation (Amharic)</label>
+                    <input type="text" className="form-control" value={formData.pronunciation_amharic}
+                      onChange={e => setFormData({ ...formData, pronunciation_amharic: e.target.value })}
+                      placeholder="Example: ኖሬቲስቴሮን" />
+                  </div>
+                </div>
+              </div>
+
+              <div className="drug-section outlined">
+                <h3 className="drug-section-title">Classification</h3>
+                <div className="form-grid">
                   <div className="form-group">
-                    <label>Route of Administration</label>
-                    <select className="form-control" value={formData.route}
-                      onChange={e => setFormData({ ...formData, route: e.target.value })}>
-                      {routes.map(r => <option key={`route-${r}`} value={r}>{r}</option>)}
+                    <label>Drug class (optional)</label>
+                    <input type="text" className="form-control" value={formData.drug_class}
+                      onChange={e => setFormData({ ...formData, drug_class: e.target.value })}
+                      placeholder="e.g. Antibiotic" />
+                  </div>
+                  <div className="form-group">
+                    <label>Default route of administration *</label>
+                    <select required className="form-control" value={formData.dispense_route || ''}
+                      onChange={e => {
+                        const selectedRoute = ADMINISTRATION_ROUTES.find((route) => route.code === e.target.value);
+                        setFormData({ ...formData, dispense_route: e.target.value, route: selectedRoute?.legacy || '' });
+                      }}>
+                      {!formData.dispense_route && <option value="">Configure this medicine's route</option>}
+                      {ADMINISTRATION_ROUTES.filter((route) => {
+                        const allowed = administrationRoutesForForm(formData.dosage_form);
+                        return !allowed || allowed.includes(route.code);
+                      }).map((route) => <option key={`route-${route.code}`} value={route.code}>{route.label}</option>)}
                     </select>
                   </div>
                   <div className="form-group">
-                    <label>Prescription Type</label>
-                    <select className="form-control" value={formData.prescription_type}
+                    <label>Prescription Type *</label>
+                    <select required className="form-control" value={formData.prescription_type}
                       onChange={e => setFormData({ ...formData, prescription_type: e.target.value })}>
-                      <option value="OTC">OTC (Over-the-counter)</option>
+                      <option value="">— Select classification —</option>
+                      <option value="OTC">OTC (select only when confirmed)</option>
                       <option value="PRESCRIPTION">PRESCRIPTION</option>
                       <option value="CONTROLLED">CONTROLLED</option>
                     </select>
                   </div>
                   <div className="form-group">
-                    <label>Drug Class / Category *</label>
+                    <label>Category *</label>
                     <div className="category-picker" role="listbox" aria-label="Medicine category">
-                      <button type="button" className={`category-tile category-tile--empty ${!formData.category_id ? 'selected' : ''}`}
-                        onClick={() => setFormData({ ...formData, category_id: '', sub_category_id: '' })}>
-                        <span className="category-tile__mark">+</span>
-                        <span>Uncategorized</span>
-                      </button>
+                      {isEditMode && !formData.category_id && (
+                        <div className="category-picker__notice">This medicine has no category. Select one to assign it.</div>
+                      )}
                       {categoriesForForm.map(c => (
                         <button type="button" key={`form-category-${c.category_id}`}
                           className={`category-tile ${String(formData.category_id) === String(c.category_id) ? 'selected' : ''}`}
+                          aria-pressed={String(formData.category_id) === String(c.category_id)}
                           onClick={() => setFormData({ ...formData, category_id: String(c.category_id), sub_category_id: '' })}>
                           <span className="category-tile__mark">{c.name.charAt(0).toUpperCase()}</span>
                           <span>{c.name}</span>
@@ -1178,8 +1344,81 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
                 </div>
               </div>
 
+              <div className="drug-section outlined">
+                <h3 className="drug-section-title">Dispensing and packaging</h3>
+                <p className="form-hint">Only enter package details the POS uses. Prices are recorded per shipment.</p>
+                {isEditMode && (
+                  <p className="form-hint">Packaging changes apply to future dispensing. Existing batch stock and saved sales are not rewritten.</p>
+                )}
+                <div className="form-grid">
+                  {(isLiquidDosageForm(formData.dosage_form) || isDropDosageForm(formData.dosage_form) ||
+                    /^(vial|ampoule|injection)$/i.test(formData.dosage_form || '')) && (
+                    <div className="form-group">
+                      <label>
+                        {/^(vial|ampoule|injection)$/i.test(formData.dosage_form || '')
+                          ? 'Ampoule / vial volume (mL) · optional'
+                          : 'Container capacity (mL)'}
+                        {' · optional'}
+                      </label>
+                      <input type="number" min="0.1" step="0.1" className="form-control"
+                        value={formData.bottle_size_ml || ''}
+                        onChange={e => setFormData({ ...formData, bottle_size_ml: e.target.value })}
+                        placeholder="Read the labeled container size" />
+                      {isLiquidDosageForm(formData.dosage_form) && (
+                        <small className="form-hint">Stock remains counted as bottles; mL is not converted into stock units.</small>
+                      )}
+                    </div>
+                  )}
+                  {isTopicalDosageForm(formData.dosage_form) && (
+                    <div className="form-group">
+                      <label>Tube size (g) · optional</label>
+                      <input type="number" min="0.1" step="0.1" className="form-control"
+                        value={formData.tube_capacity_g || ''}
+                        onChange={e => setFormData({ ...formData, tube_capacity_g: e.target.value })}
+                        placeholder="e.g. 15 g" />
+                      <small className="form-hint">One tube is one inventory unit.</small>
+                    </div>
+                  )}
+                  {String(formData.dosage_form || '').toLowerCase() === 'inhaler' && (
+                    <div className="form-group">
+                      <label>Number of doses per inhaler · optional</label>
+                      <input type="number" min="1" step="1" className="form-control"
+                        value={formData.puff_capacity || ''}
+                        onChange={e => setFormData({ ...formData, puff_capacity: e.target.value })}
+                        placeholder="Read the labeled dose count" />
+                      <small className="form-hint">One inhaler is one inventory unit.</small>
+                    </div>
+                  )}
+                  {hasStripPackaging(formData.dosage_form) && (
+                    <>
+                      <div className="form-group">
+                        <label>{/effervescent/i.test(formData.dosage_form) ? 'Units per tube / pack' : /suppository/i.test(formData.dosage_form) ? 'Units per suppository strip' : 'Units per strip'} · optional</label>
+                        <input type="number" min="2" step="1" className="form-control"
+                          value={formData.units_per_strip || ''}
+                          onChange={e => setFormData({ ...formData, units_per_strip: e.target.value })}
+                          placeholder={/effervescent/i.test(formData.dosage_form) ? 'Default 20; confirm the labeled pack size' : /suppository/i.test(formData.dosage_form) ? 'Default 5; confirm the labeled strip size' : 'Default 10; confirm the labeled strip size'} />
+                        <small className="form-hint">
+                          1 {getInventoryUnitLabel(formData.dosage_form, formData.base_unit)} = 1 stock unit; 1 { /effervescent/i.test(formData.dosage_form) ? 'tube / pack' : 'strip' } = {Number(formData.units_per_strip) > 1 ? formData.units_per_strip : '—'} {getInventoryUnitPlural(formData.dosage_form, formData.base_unit)}. Confirm or customize against the product label.
+                        </small>
+                      </div>
+                      {formData.units_per_strip && (
+                        <>
+                          <label className="form-group">
+                            <span>Allow partial dispensing</span>
+                            <span><input type="checkbox" checked={formData.allow_open_package}
+                              onChange={e => setFormData({ ...formData, allow_open_package: e.target.checked })} /> Allow selling individual doses from an opened package</span>
+                          </label>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+
               {/* SECTION B – Clinical Info */}
-              <div className="drug-section tinted">
+              <details className="drug-clinical-details">
+                <summary>Clinical details <span>Optional · open only when needed</span></summary>
+                <div className="drug-section tinted">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <div>
                     <h3 className="drug-section-title" style={{ margin: 0, borderBottom: 'none', paddingBottom: 0 }}>
@@ -1226,112 +1465,30 @@ export const Drugs = ({ onOpenPOS, prefillCode, onConsumePrefill, onNavigateImpo
                       onChange={e => setFormData({ ...formData, storage_conditions: e.target.value })} />
                   </div>
                 </div>
-              </div>
-
-              {/* SECTION C – Initial Stock (Add only) */}
-              {!isEditMode && (
-                <div className="drug-section outlined">
-                  <h3 className="drug-section-title">Section C — Initial Stock</h3>
-                  <p className="form-hint" style={{ marginBottom: '0.9rem' }}>
-                    Do you have stock for this drug right now?
-                  </p>
-                  <div className="stock-choice-row">
-                    <button type="button" onClick={() => setAddInitialStock(true)}
-                      className={`choice-btn ${addInitialStock ? 'selected' : ''}`}>
-                      Yes, Add Initial Stock
-                    </button>
-                    <button type="button" onClick={() => setAddInitialStock(false)}
-                      className={`choice-btn ${!addInitialStock ? 'selected' : ''}`}>
-                      No, Register Drug Only
-                    </button>
-                  </div>
-
-                  {addInitialStock && (
-                    <div className="initial-stock-panel fade-in">
-                      <div className="form-grid">
-                        <div className="form-group">
-                          <label>Supplier *</label>
-                          <select required className="form-control" value={formData.initial_stock.supplier_id}
-                            onChange={e => setFormData({ ...formData, initial_stock: { ...formData.initial_stock, supplier_id: e.target.value } })}>
-                            <option value="">— Select Supplier —</option>
-                            {suppliers.map(s => <option key={`form-supplier-${s.supplier_id}`} value={s.supplier_id}>{s.name}</option>)}
-                          </select>
-                        </div>
-                        <div className="form-group">
-                          <label>Batch Number *</label>
-                          <input required type="text" className="form-control" value={formData.initial_stock.batch_number}
-                            onChange={e => setFormData({ ...formData, initial_stock: { ...formData.initial_stock, batch_number: e.target.value } })} />
-                        </div>
-                        <div className="form-group">
-                          <label>Expiry Date *</label>
-                          <input required type="date" className="form-control" value={formData.initial_stock.expiry_date}
-                            onChange={e => setFormData({ ...formData, initial_stock: { ...formData.initial_stock, expiry_date: e.target.value } })} />
-                        </div>
-                        <div className="form-group">
-                          <label>Quantity *</label>
-                          <input required type="number" min="1" className="form-control" value={formData.initial_stock.quantity}
-                            onChange={e => setFormData({ ...formData, initial_stock: { ...formData.initial_stock, quantity: e.target.value } })} />
-                        </div>
-                        <div className="form-group">
-                          <label>Barcode</label>
-                          <input type="text" className="form-control" value={formData.initial_stock.barcode}
-                            onChange={e => setFormData({ ...formData, initial_stock: { ...formData.initial_stock, barcode: e.target.value } })}
-                            placeholder="Scanned codes land here" />
-                        </div>
-                        <div className="form-group">
-                          <label>QR Code</label>
-                          <input type="text" className="form-control" value={formData.initial_stock.qr_code}
-                            onChange={e => setFormData({ ...formData, initial_stock: { ...formData.initial_stock, qr_code: e.target.value } })} />
-                        </div>
-                        <div className="form-group">
-                          <label>ABC Category</label>
-                          <select className="form-control" value={formData.initial_stock.abc_category}
-                            onChange={e => setFormData({ ...formData, initial_stock: { ...formData.initial_stock, abc_category: e.target.value } })}>
-                            <option value="">— Select —</option>
-                            <option value="A">A</option>
-                            <option value="B">B</option>
-                            <option value="C">C</option>
-                          </select>
-                        </div>
-                        <div className="form-group">
-                          <label>VEN Category</label>
-                          <select className="form-control" value={formData.initial_stock.ven_category}
-                            onChange={e => setFormData({ ...formData, initial_stock: { ...formData.initial_stock, ven_category: e.target.value } })}>
-                            <option value="">— Select —</option>
-                            <option value="V">V</option>
-                            <option value="E">E</option>
-                            <option value="N">N</option>
-                          </select>
-                        </div>
-                        <div className="form-group">
-                          <label>Buy Price (ETB) *</label>
-                          <input required type="number" step="0.01" min="0" className="form-control" value={formData.initial_stock.buy_price}
-                            onChange={e => {
-                              const bp = parseFloat(e.target.value) || 0;
-                              setFormData({ ...formData, initial_stock: { ...formData.initial_stock, buy_price: e.target.value, sell_price: (bp * 1.25).toFixed(2) } });
-                            }} />
-                        </div>
-                        <div className="form-group">
-                          <label>Sell Price (Auto +25%)</label>
-                          <input type="number" step="0.01" min="0" className="form-control" value={formData.initial_stock.sell_price}
-                            onChange={e => setFormData({ ...formData, initial_stock: { ...formData.initial_stock, sell_price: e.target.value } })} />
-                        </div>
-                      </div>
-                    </div>
-                  )}
                 </div>
-              )}
+              </details>
 
               <div className="confirm-actions" style={{ marginTop: '1.5rem' }}>
                 <button type="button" className="btn btn-secondary" onClick={() => !savingMedicine && setIsModalOpen(false)} disabled={savingMedicine}>
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary" disabled={savingMedicine} aria-busy={savingMedicine}>
-                  {savingMedicine ? <Loader2 size={16} className="spin" /> : <Check size={16} />}
-                  {savingMedicine
-                    ? (isEditMode ? 'Saving Changes…' : 'Registering Medicine…')
-                    : (isEditMode ? 'Save Changes' : (addInitialStock ? 'Review & Save Medicine' : 'Save Medicine'))}
-                </button>
+                {isEditMode ? (
+                  <button type="submit" className="btn btn-primary" disabled={savingMedicine} aria-busy={savingMedicine}>
+                    {savingMedicine ? <Loader2 size={16} className="spin" /> : <Check size={16} />}
+                    {savingMedicine ? 'Saving Changes…' : 'Save Changes'}
+                  </button>
+                ) : (
+                  <>
+                    <button type="submit" name="saveAction" value="save-only" className="btn btn-secondary" disabled={savingMedicine}>
+                      {savingMedicine ? <Loader2 size={16} className="spin" /> : <Check size={16} />}
+                      Save Medicine Only
+                    </button>
+                    <button type="submit" name="saveAction" value="save-receive-stock" className="btn btn-primary" disabled={savingMedicine} aria-busy={savingMedicine}>
+                      {savingMedicine ? <Loader2 size={16} className="spin" /> : <PackagePlus size={16} />}
+                      {savingMedicine ? 'Saving Medicine…' : 'Save & Receive Stock →'}
+                    </button>
+                  </>
+                )}
               </div>
             </form>
           </div>

@@ -59,7 +59,14 @@ export const medicinesAPI = {
   import: (medicines) => api.post('/medicines/import', { medicines }),
   previewImport: (rows, mode = 'batch') => api.post('/medicines/import/preview', { rows, mode }),
   confirmImport: (rows, mode = 'batch') => api.post('/medicines/import/confirm', { rows, mode }),
-  importTemplate: (params) => api.get('/medicines/import/template', { params })
+  importTemplate: (params) => api.get('/medicines/import/template', { params }),
+  setupTemplate: () => api.get('/medicines/setup-template', { responseType: 'blob' }),
+  previewSetupImport: (file) => api.post('/medicines/setup-import/preview', file, {
+    headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }
+  }),
+  confirmSetupImport: (file) => api.post('/medicines/setup-import/confirm', file, {
+    headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }
+  })
 };
 
 export const inventoryAPI = {
@@ -69,9 +76,12 @@ export const inventoryAPI = {
   getBinCardIndex: (params) => api.get('/inventory/bincard-index', { params }),
   getBinCardDetail: (medicine_id, params) => api.get(`/inventory/bincard/${medicine_id}`, { params }),
   getWhatToBuy: (params) => api.get('/inventory/what-to-buy', { params }),
+  getDataQuality: () => api.get('/inventory/data-quality'),
+  updateBatchMetadata: (batchId, data) => api.patch(`/inventory/batches/${batchId}`, data),
+  updateBatch: (batchId, data) => api.patch(`/inventory/batches/${batchId}`, data),
+  updateResupply: (batchId, data) => api.patch(`/inventory/batches/${batchId}/resupply`, data),
+  adjustSingleBatch: (data) => api.post(`/inventory/batches/${data.batch_id}/adjust`, data),
   getMovements: (params) => api.get('/inventory/movements', { params }),
-  adjustStock: (data) => api.post('/inventory/adjust', data),
-  adjustStockBulk: (data) => api.post('/inventory/adjust-bulk', data),
   getAlerts: () => api.get('/inventory/alerts')
 };
 
@@ -82,12 +92,32 @@ export const salesAPI = {
   getDashboardStats: () => api.get('/sales/stats/dashboard')
 };
 
+export const creditsAPI = {
+  getAll: () => api.get('/credits'),
+  getPayments: (id) => api.get(`/credits/${id}/payments`),
+  addPayment: (id, data) => api.post(`/credits/${id}/payments`, data)
+};
+
 export const suppliersAPI = {
   getAll: (params) => api.get('/suppliers', { params }),
   getById: (id) => api.get(`/suppliers/${id}`),
   create: (data) => api.post('/suppliers', data),
   update: (id, data) => api.put(`/suppliers/${id}`, data),
   changeStatus: (id, status) => api.put(`/suppliers/${id}/status`, { status })
+};
+
+export const supplierInvoicesAPI = {
+  list: (params) => api.get('/suppliers/invoices', { params }),
+  getById: (id) => api.get(`/suppliers/invoices/${id}`),
+  createOrLink: (data) => api.post('/suppliers/invoices', data),
+  addPayment: (id, data) => api.post(`/suppliers/invoices/${id}/payments`, data),
+  getSupplierAccount: (supplierId) => api.get(`/suppliers/invoices/supplier/${supplierId}/account`),
+};
+
+export const manufacturersAPI = {
+  getAll: (params) => api.get('/manufacturers', { params }),
+  create: (data) => api.post('/manufacturers', data),
+  update: (id, data) => api.put(`/manufacturers/${id}`, data)
 };
 
 export const usersAPI = {
@@ -149,11 +179,6 @@ export const ddiAPI = {
       typeof m === 'string' ? m : (m.generic_name || m.brand_name || '')
     ).filter(Boolean)
   })
-};
-
-export const searchAPI = {
-  global: (q, params) => api.get('/search', { params: { q, ...params } }),
-  pages: () => api.get('/search/pages')
 };
 
 export const dataAPI = {

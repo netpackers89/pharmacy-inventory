@@ -43,7 +43,10 @@ const authRoutes = require('./routes/authRoutes');
 const medicineRoutes = require('./routes/medicineRoutes');
 const inventoryRoutes = require('./routes/inventoryRoutes');
 const salesRoutes = require('./routes/salesRoutes');
+const creditRoutes = require('./routes/creditRoutes');
 const supplierRoutes = require('./routes/supplierRoutes');
+const supplierInvoiceRoutes = require('./routes/supplierInvoiceRoutes');
+const manufacturerRoutes = require('./routes/manufacturerRoutes');
 const userRoutes = require('./routes/userRoutes');
 const aiRoutes = require('./routes/aiRoutes');
 const dataRoutes = require('./routes/dataRoutes');
@@ -53,7 +56,6 @@ const reportRoutes = require('./routes/reportRoutes');
 const auditRoutes = require('./routes/auditRoutes');
 const ddiRoutes = require('./routes/ddiRoutes');
 const notificationRoutes = require('./routes/notificationRoutes');
-const searchRoutes = require('./routes/searchRoutes');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -155,7 +157,10 @@ app.use('/api/auth', authRoutes);
 app.use('/api/medicines', medicineRoutes);
 app.use('/api/inventory', inventoryRoutes);
 app.use('/api/sales', salesRoutes);
+app.use('/api/credits', creditRoutes);
+app.use('/api/suppliers/invoices', supplierInvoiceRoutes);
 app.use('/api/suppliers', supplierRoutes);
+app.use('/api/manufacturers', manufacturerRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api/data', dataRoutes);
@@ -165,7 +170,6 @@ app.use('/api/reports', reportRoutes);
 app.use('/api/audit-logs', auditRoutes);
 app.use('/api/ddi', ddiRoutes);
 app.use('/api/notifications', notificationRoutes);
-app.use('/api/search', searchRoutes);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
@@ -201,6 +205,8 @@ async function startServer() {
   // a restart or a second instance can never send the same period twice).
   const { startReportScheduler } = require('./services/reportSchedulerService');
   startReportScheduler();
+  const { startOwnerBot } = require('./services/telegramBotService');
+  startOwnerBot();
 
   const server = require('http').createServer(app);
   const io = require('./socket').init(server, corsOptions);

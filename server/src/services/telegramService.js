@@ -111,6 +111,43 @@ async function sendTelegramMessage(message, { chatId = CHAT_ID, parseMode = 'HTM
     : { ok: false, error: result.error };
 }
 
+async function sendTelegramPhoto(buffer, filename, { chatId = CHAT_ID, caption = '' } = {}) {
+  if (!hasToken()) {
+    return { ok: false, skipped: true, error: 'Telegram bot token is not configured.' };
+  }
+  if (!chatId) {
+    return { ok: false, skipped: true, error: 'Telegram chat id is not configured.' };
+  }
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '');
+  if (!bytes.length) return { ok: false, error: 'Empty image.' };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DOCUMENT_TIMEOUT_MS);
+  try {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    if (caption) form.append('caption', String(caption).slice(0, 1000));
+    form.append('photo', new Blob([new Uint8Array(bytes)], { type: 'image/png' }), filename || 'growth-chart.png');
+    const response = await fetch(`${API_BASE}/bot${BOT_TOKEN}/sendPhoto`, {
+      method: 'POST',
+      body: form,
+      signal: controller.signal,
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok || !body || !body.ok) {
+      return { ok: false, error: (body && body.description) || `Telegram HTTP ${response.status}` };
+    }
+    return { ok: true, message_id: body.result && body.result.message_id };
+  } catch (err) {
+    const reason = err && err.name === 'AbortError'
+      ? 'Telegram photo upload timed out.'
+      : 'Telegram is unreachable (network error).';
+    return { ok: false, error: reason };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Upload a document (Excel/PDF report) to the configured chat as an attachment.
  *
@@ -126,7 +163,6 @@ async function sendTelegramDocument(buffer, filename, { chatId = CHAT_ID, captio
   if (!chatId) {
     return { ok: false, skipped: true, error: 'Telegram chat id is not configured (set TELEGRAM_CHAT_ID).' };
   }
-
   const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '');
   if (!bytes.length) return { ok: false, error: 'Empty document.' };
   if (bytes.length > DOCUMENT_MAX_BYTES) {
@@ -219,6 +255,7 @@ module.exports = {
   escapeHtml,
   sendTelegramMessage,
   sendTelegramDocument,
+  sendTelegramPhoto,
   discoverChats,
   describeTelegramStatus,
   callTelegram,

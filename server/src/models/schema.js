@@ -62,7 +62,7 @@ async function initSchema() {
       selling_price DECIMAL(10,2) DEFAULT 0.00,
       unit_price DECIMAL(10,2) DEFAULT 0.00,
       vat_tax DECIMAL(5,2) DEFAULT 0.00,
-      stock_count INTEGER DEFAULT 0
+      stock_quantity INTEGER DEFAULT 0
     );`,
 
     // sales table
@@ -85,15 +85,6 @@ async function initSchema() {
       price DECIMAL(10,2) NOT NULL
     );`,
 
-    // physical stock counts audit log table
-    `CREATE TABLE IF NOT EXISTS physical_counts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      counted_by VARCHAR(100),
-      total_items_checked INTEGER,
-      discrepancy_count INTEGER,
-      gross_check_report TEXT
-    );`
   ];
 
   for (const sql of createTablesSQL) {

@@ -3,15 +3,12 @@
  *
  * CORE PRINCIPLE: inventory is ALWAYS counted in one BASE UNIT (a single
  * dose / single product). A medicine may additionally define an exact
- * packaging chain:
+ * optional strip conversion:
  *
  *   1 base unit ──(units_per_strip)──> 1 STRIP
- *   1 strip ──(strips_per_inner_box)──> 1 INNER BOX
- *   1 inner box ──(inner_boxes_per_outer_box)──> 1 OUTER BOX
  *
- * Every factor is an exact integer stored per medicine — never a range and
- * never a hardcoded assumption. Levels that are not configured stay NULL and
- * are simply not offered as a selling/dispensing unit.
+ * The legacy box columns remain in the database for compatibility, but box
+ * conversions are no longer active selling or dispensing units.
  *
  * Both the medicine controller (writing master data) and the sales controller
  * (converting dispensing units into base units server-side, never trusting
@@ -19,10 +16,10 @@
  * drift apart.
  */
 
-const SELLING_UNITS = ['SINGLE_DOSE', 'STRIP', 'INNER_BOX', 'OUTER_BOX'];
+const SELLING_UNITS = ['SINGLE_DOSE', 'STRIP'];
 
 const BASE_UNITS = [
-  'TABLET', 'CAPSULE', 'BOTTLE', 'TUBE', 'VIAL', 'AMPOULE',
+  'TABLET', 'CAPSULE', 'BOTTLE', 'TUBE', 'JAR', 'VIAL', 'AMPOULE',
   'INJECTION', 'SACHET', 'PIECE', 'UNIT',
 ];
 
@@ -32,6 +29,7 @@ const BASE_UNIT_LABELS = {
   CAPSULE: 'capsule',
   BOTTLE: 'bottle',
   TUBE: 'tube',
+  JAR: 'jar',
   VIAL: 'vial',
   AMPOULE: 'ampoule',
   INJECTION: 'injection',
@@ -39,6 +37,14 @@ const BASE_UNIT_LABELS = {
   PIECE: 'piece',
   UNIT: 'unit',
 };
+const DISPENSE_FREQUENCIES = new Set([
+  'QD', 'BID', 'TID', 'QID', 'QOD', 'Q4H', 'Q6H', 'Q8H',
+  'Q12H', 'QW', 'BIW', 'PRN', 'STAT',
+]);
+const ADMINISTRATION_ROUTES = new Set([
+  'PO', 'SL', 'BU', 'IV', 'IM', 'SC', 'TOP', 'OPH', 'OD', 'OS', 'OU',
+  'OTIC', 'AD', 'AS', 'AU', 'PR', 'PV', 'INH',
+]);
 
 const UNIT_LABELS = {
   SINGLE_DOSE: 'Single',
@@ -53,11 +59,13 @@ function baseUnitFromDosageForm(dosageForm) {
   if (/TAB|\bTABLET/.test(form)) return 'TABLET';
   if (/CAPSULE|CAP\b/.test(form)) return 'CAPSULE';
   if (/BOTTLE|SUSPENSION|SYRUP|DROP|SOLUTION/.test(form)) return 'BOTTLE';
+  if (/LOTION/.test(form)) return 'BOTTLE';
+  if (/JAR/.test(form)) return 'JAR';
   if (/TUBE|CREAM|GEL|OINTMENT|PASTE/.test(form)) return 'TUBE';
   if (/VIAL/.test(form)) return 'VIAL';
   if (/AMPOULE/.test(form)) return 'AMPOULE';
   if (/INJECTION|INJECTABLE/.test(form)) return 'INJECTION';
-  if (/SACHET|POWDER/.test(form)) return 'SACHET';
+  if (/SACHET|POWDER|STARCH/.test(form)) return 'SACHET';
   return 'UNIT';
 }
 
@@ -80,11 +88,15 @@ function optionalPrice(value) {
 }
 
 /**
- * Normalize a medicine record into a packaging descriptor.
- * Unknown/absent levels are null; the chain is only as deep as configured.
+ * Normalize a medicine record into the current POS packaging descriptor.
  */
 function normalizePackaging(med) {
-  const unitsPerStrip = optionalPositiveInt(med?.units_per_strip, { min: 2 });
+  const medicineUnitsPerStrip = optionalPositiveInt(med?.units_per_strip, { min: 2 });
+  const batchUnitsPerStrip =
+      String(med?.packaging_unit || '').toUpperCase() === 'STRIP'
+    ? optionalPositiveInt(med?.units_per_package, { min: 2 })
+    : null;
+  const unitsPerStrip = medicineUnitsPerStrip || batchUnitsPerStrip;
   const stripsPerInner = optionalPositiveInt(med?.strips_per_inner_box, { min: 2 });
   const innerPerOuter = optionalPositiveInt(med?.inner_boxes_per_outer_box, { min: 2 });
 
@@ -92,18 +104,12 @@ function normalizePackaging(med) {
     ? String(med.base_unit).toUpperCase()
     : baseUnitFromDosageForm(med?.dosage_form);
 
-  const allowOpen = med?.allow_open_package === undefined
-    ? true
-    : Boolean(med.allow_open_package);
+  const allowOpen = med?.allow_open_package === true || med?.allow_open_package === 'true';
 
-  /* Cumulative base units per selling unit (null = level not configured). */
+  /* Base units per active POS selling unit (null = conversion unavailable). */
   const factors = {
     SINGLE_DOSE: 1,
     STRIP: unitsPerStrip,
-    INNER_BOX: unitsPerStrip && stripsPerInner ? unitsPerStrip * stripsPerInner : null,
-    OUTER_BOX: unitsPerStrip && stripsPerInner && innerPerOuter
-      ? unitsPerStrip * stripsPerInner * innerPerOuter
-      : null,
   };
 
   return {
@@ -112,6 +118,7 @@ function normalizePackaging(med) {
     units_per_strip: unitsPerStrip,
     strips_per_inner_box: unitsPerStrip ? stripsPerInner : null,
     inner_boxes_per_outer_box: stripsPerInner ? innerPerOuter : null,
+    packaging_verified: med?.packaging_verified === true || med?.packaging_verified === 'true',
     allow_open_package: allowOpen,
     factors,
     selling_units: SELLING_UNITS.filter((u) => factors[u] !== null),
@@ -124,6 +131,22 @@ function baseUnitsFor(packaging, unit) {
   if (!SELLING_UNITS.includes(key)) return null;
   const factor = packaging.factors[key];
   return factor === null || factor === undefined ? null : factor;
+}
+
+function isCountableMedicine(medicine = {}) {
+  const baseUnit = String(medicine.base_unit || '').toUpperCase();
+  const countableBaseUnits = ['TABLET', 'CAPSULE', 'SACHET', 'PIECE'];
+  if (countableBaseUnits.includes(baseUnit)) return true;
+  if (baseUnit && baseUnit !== 'UNIT' && BASE_UNITS.includes(baseUnit)) return false;
+  return /\b(tablet|capsule|sachet|suppository|piece)s?\b/i.test(String(medicine.dosage_form || ''));
+}
+
+function requiresSealedPackage(medicine, dispensingUnit, packaging) {
+  return String(dispensingUnit || '').toUpperCase() === 'SINGLE_DOSE' &&
+    isCountableMedicine(medicine) &&
+    Number.isInteger(packaging?.factors?.STRIP) &&
+    packaging.factors.STRIP > 1 &&
+    !packaging?.allow_open_package;
 }
 /**
  * Configured commercial price per selling unit (may be null → derive from
@@ -193,6 +216,9 @@ function validatePackagingInput(body = {}) {
   if (body.allow_open_package !== undefined) {
     out.allow_open_package = Boolean(body.allow_open_package);
   }
+  if (body.packaging_verified !== undefined) {
+    out.packaging_verified = body.packaging_verified === true || body.packaging_verified === 'true';
+  }
 
   for (const field of [
     'sell_price_unit', 'sell_price_strip',
@@ -218,15 +244,18 @@ function validatePackagingInput(body = {}) {
         continue;
       }
       const n = Number(body[field]);
-      if (!Number.isFinite(n) || n < 1) {
-        throw new Error(`${field} must be 1 or more`);
+      if (!Number.isFinite(n) || n <= 0 || (field === 'dispense_duration_days' && !Number.isInteger(n))) {
+        throw new Error(`${field} must be a positive ${field === 'dispense_duration_days' ? 'whole number' : 'number'}`);
       }
-      out[field] = field === 'dispense_dose' ? Math.round(n * 100) / 100 : Math.floor(n);
+      out[field] = field === 'dispense_dose' ? Math.round(n * 100) / 100 : n;
     }
   }
 
   if (body.dispense_frequency !== undefined) {
     const code = String(body.dispense_frequency || '').toUpperCase().trim();
+    if (code && !DISPENSE_FREQUENCIES.has(code)) {
+      throw new Error('dispense_frequency must be a supported frequency code.');
+    }
     out.dispense_frequency = code || null;
   }
   if (body.dispense_frequency_interval !== undefined) {
@@ -248,6 +277,128 @@ function validatePackagingInput(body = {}) {
   return out;
 }
 
+function validateVerifiedPackaging(medicine = {}) {
+  const form = String(medicine.dosage_form || '').toLowerCase();
+  const baseUnit = String(medicine.base_unit || '').toUpperCase();
+  if (!form) throw new Error('Verified medicine setup requires a dosage form.');
+  if (!baseUnit) throw new Error('Verified medicine setup requires a stock base unit.');
+  validateMedicineSetupCompatibility(medicine, { requireRecognizedBaseUnit: true });
+  if (/tablet|capsule|sachet|powder|suppository/.test(form) ||
+      ['TABLET', 'CAPSULE', 'SACHET', 'PIECE'].includes(baseUnit)) {
+    if (
+      optionalPositiveInt(medicine.units_per_strip, { min: 2 }) === null) {
+      throw new Error('Verified countable dosage forms require an exact units-per-package value.');
+    }
+  }
+  if (/syrup|susp(?:ension)?|solution|oral liquid|drops?/.test(form) &&
+      !(Number(medicine.bottle_size_ml) > 0)) {
+    throw new Error('Verified liquid packaging requires a confirmed bottle capacity in mL.');
+  }
+  if (/syrup|susp(?:ension)?|solution|oral liquid|drops?/.test(form)) {
+    const supportedFrequencies = new Set([
+      'QD', 'BID', 'TID', 'QID', 'QOD', 'Q4H', 'Q6H', 'Q8H',
+      'Q12H', 'QW', 'BIW', 'PRN', 'STAT',
+    ]);
+    if (!(Number(medicine.dispense_dose) > 0)) {
+      throw new Error('Verified liquid setup requires a positive adult dose in mL.');
+    }
+    if (!supportedFrequencies.has(String(medicine.dispense_frequency || '').toUpperCase())) {
+      throw new Error('Verified liquid setup requires a supported adult frequency.');
+    }
+    if (!Number.isInteger(Number(medicine.dispense_duration_days)) || Number(medicine.dispense_duration_days) < 1) {
+      throw new Error('Verified liquid setup requires a positive adult duration in whole days.');
+    }
+  }
+  if (/inhaler|metered dose|mdi|dpi|nasal spray|pen/.test(form) &&
+      optionalPositiveInt(medicine.puff_capacity) === null) {
+    throw new Error('Verified inhaler and device packaging requires a confirmed whole-number puff capacity.');
+  }
+  return true;
+}
+
+function validateMedicineSetupCompatibility(medicine = {}, { requireRecognizedBaseUnit = false } = {}) {
+  const form = String(medicine.dosage_form || '').toLowerCase();
+  const baseUnit = String(medicine.base_unit || '').toUpperCase().trim();
+  if (baseUnit && !BASE_UNITS.includes(baseUnit)) {
+    throw new Error(`Stock base unit ${baseUnit} is not supported by inventory packaging.`);
+  }
+  if (requireRecognizedBaseUnit && baseUnit === 'UNIT' &&
+      !/tablet|capsule|sachet|powder|suppository|syrup|susp(?:ension)?|solution|oral liquid|drops?|cream|ointment|gel|lotion|paste|topical|inhaler|metered dose|mdi|dpi|nasal spray|pen|vial|ampoule|injection|injectable/i.test(form)) {
+    throw new Error('Stock base unit UNIT requires a recognized dosage form for POS dispensing.');
+  }
+  const expectedUnits = /capsule/.test(form) ? ['CAPSULE']
+    : /tablet/.test(form) ? ['TABLET']
+      : /syrup|susp(?:ension)?|solution|oral liquid|drops?/.test(form) ? ['BOTTLE']
+        : /lotion/.test(form) ? ['BOTTLE', 'TUBE', 'JAR']
+          : /cream|ointment|gel|paste|topical/.test(form) ? ['TUBE', 'JAR']
+          : /inhaler|metered dose|mdi|dpi|nasal spray|pen/.test(form) ? ['UNIT', 'PIECE']
+            : /vial/.test(form) ? ['VIAL']
+              : /ampoule/.test(form) ? ['AMPOULE']
+                : /injection|injectable/.test(form) ? ['INJECTION', 'VIAL', 'AMPOULE']
+                  : /sachet|powder/.test(form) ? ['SACHET']
+                    : /suppository/.test(form) ? ['PIECE', 'UNIT'] : null;
+
+  if (expectedUnits && !baseUnit) {
+    throw new Error('Stock base unit is required for this dosage form.');
+  }
+  if (expectedUnits && !expectedUnits.includes(baseUnit)) {
+    throw new Error(`Stock base unit ${baseUnit} does not match dosage form ${medicine.dosage_form}.`);
+  }
+
+  const hasSolidConversion = /solid|tablet|capsule|sachet|powder|suppository/.test(form) ||
+    ['TABLET', 'CAPSULE', 'SACHET', 'PIECE'].includes(baseUnit);
+  for (const field of [
+    'units_per_strip',
+    'strips_per_inner_box',
+    'inner_boxes_per_outer_box',
+  ]) {
+    const value = medicine[field];
+    if (value !== null && value !== undefined && value !== '' &&
+        optionalPositiveInt(value, { min: 2 }) === null) {
+      throw new Error(`${field} must be a whole number of 2 or more.`);
+    }
+  }
+  const hasUnitsPerStrip = optionalPositiveInt(medicine.units_per_strip, { min: 2 }) !== null;
+  const hasStripsPerInnerBox = optionalPositiveInt(medicine.strips_per_inner_box, { min: 2 }) !== null;
+  const hasInnerBoxesPerOuterBox = optionalPositiveInt(medicine.inner_boxes_per_outer_box, { min: 2 }) !== null;
+  if (hasStripsPerInnerBox && !hasUnitsPerStrip) {
+    throw new Error('Inner box conversion requires a valid units-per-strip value.');
+  }
+  if (hasInnerBoxesPerOuterBox && !hasStripsPerInnerBox) {
+    throw new Error('Outer box conversion requires a valid strips-per-inner-box value.');
+  }
+  if (!hasSolidConversion && [
+    medicine.units_per_strip,
+    medicine.strips_per_inner_box,
+    medicine.inner_boxes_per_outer_box,
+  ].some((value) => value !== null && value !== undefined && value !== '')) {
+    throw new Error('Package strip and box conversions are only valid for countable dosage forms.');
+  }
+  return true;
+}
+
+function validateAdministrationRoute(dosageForm, route) {
+  if (route === null || route === undefined || route === '') return true;
+  const normalizedRoute = String(route).toUpperCase().trim();
+  if (!ADMINISTRATION_ROUTES.has(normalizedRoute)) {
+    throw new Error(`Administration route ${normalizedRoute} is not supported.`);
+  }
+  const form = String(dosageForm || '').toLowerCase();
+  const allowedRoutes = /eye\s*drops?|ophthalmic/.test(form) ? ['OPH', 'OD', 'OS', 'OU']
+    : /ear\s*drops?|otic/.test(form) ? ['OTIC', 'AD', 'AS', 'AU']
+      : /vaginal pessary|pessary/.test(form) ? ['PV']
+        : /suppository/.test(form) ? ['PR', 'PV']
+          : /cream|ointment|gel|lotion|paste|topical/.test(form) ? ['TOP']
+            : /inhaler|metered dose|\bmdi\b|\bdpi\b/.test(form) ? ['INH']
+              : /injection|injectable|vial|ampoule/.test(form) ? ['IV', 'IM', 'SC']
+                : /tablet|capsule|syrup|suspension|oral|solution/.test(form) ? ['PO', 'SL', 'BU']
+                  : null;
+  if (allowedRoutes && !allowedRoutes.includes(normalizedRoute)) {
+    throw new Error(`Administration route ${normalizedRoute} is not compatible with dosage form ${dosageForm}.`);
+  }
+  return true;
+}
+
 module.exports = {
   SELLING_UNITS,
   BASE_UNITS,
@@ -256,6 +407,11 @@ module.exports = {
   baseUnitFromDosageForm,
   normalizePackaging,
   baseUnitsFor,
+  isCountableMedicine,
+  requiresSealedPackage,
   configuredPriceFor,
   validatePackagingInput,
+  validateVerifiedPackaging,
+  validateMedicineSetupCompatibility,
+  validateAdministrationRoute,
 };

@@ -1,8 +1,18 @@
 const db = require('../config/db');
 const { getIO } = require('../socket');
+const { isCurrencyAmount } = require('../utils/finance');
 const {
   SELLING_UNITS, UNIT_LABELS, normalizePackaging, baseUnitsFor, configuredPriceFor,
+  validateAdministrationRoute,
 } = require('../utils/packaging');
+
+const isValidDateOnly = (value) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+  if (!match) return false;
+  const [, year, month, day] = match.map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+};
 
 exports.getAllSales = async (req, res) => {
   try {
@@ -105,7 +115,10 @@ exports.createSale = async (req, res) => {
       throw new Error('Authenticated staff account required for sales');
     }
 
-    const { items, payment_method, override_reason, operation_id } = req.body;
+    const {
+      items, payment_method, payment_type, paid_amount, due_date,
+      customer_name, customer_phone, override_reason, operation_id, discount, tax, cash_received,
+    } = req.body;
 
     // ── Idempotency: retrying the same checkout can never double-sell ──────
     let existingSale = null;
@@ -146,6 +159,9 @@ exports.createSale = async (req, res) => {
       if (!medId || !Number.isInteger(Number(medId))) {
         throw new Error('Each cart item needs a valid medicine_id');
       }
+      if (item.prescription_date && !isValidDateOnly(item.prescription_date)) {
+        throw new Error('Invalid prescription date. Use YYYY-MM-DD.');
+      }
 
       /*
        * QUANTITY: single doses to dispense. Validated as a positive integer —
@@ -157,20 +173,44 @@ exports.createSale = async (req, res) => {
         `SELECT medicine_id, generic_name, brand_name, strength, prescription_type, status,
                 dosage_form, base_unit, units_per_strip, strips_per_inner_box,
                 inner_boxes_per_outer_box, allow_open_package,
-                sell_price_unit, sell_price_strip, sell_price_inner_box, sell_price_outer_box
-           FROM medicines WHERE medicine_id = $1`,
+             packaging_verified,
+             sell_price_unit, sell_price_strip, sell_price_inner_box, sell_price_outer_box
+        FROM medicines WHERE medicine_id = $1`,
         [medId]
       );
       if (medRes.rows.length === 0) {
         throw new Error(`Medicine ID ${medId} does not exist`);
       }
       const medicine = medRes.rows[0];
+      validateAdministrationRoute(medicine.dosage_form, item.route_of_admin);
       if (medicine.status !== 'ACTIVE') {
         throw new Error(
           `Inactive medicine "${medicine.generic_name}" cannot be sold. This medicine is deactivated — please contact an administrator to activate it.`
         );
       }
-      const rxType = (medicine.prescription_type || 'OTC').toUpperCase();
+      const rxType = String(medicine.prescription_type || '').toUpperCase();
+      if (!['OTC', 'PRESCRIPTION', 'CONTROLLED'].includes(rxType)) {
+        throw new Error(
+          `Medicine "${medicine.generic_name}" has no valid prescription classification. Correct its master record before checkout.`
+        );
+      }
+
+      const preferredBatchId = item.batch_id == null ? null : Number(item.batch_id);
+      if (preferredBatchId !== null && (!Number.isSafeInteger(preferredBatchId) || preferredBatchId <= 0)) {
+        throw new Error(`Invalid batch selection for "${medicine.generic_name}"`);
+      }
+      const batchesRes = await client.query(`
+        SELECT batch_id, stock_quantity, sell_price, units_per_package,
+               packaging_unit, packaging_verified AS batch_packaging_verified
+        FROM batches
+        WHERE medicine_id = $1 AND stock_quantity > 0 AND status = 'ACTIVE'
+        ORDER BY CASE WHEN batch_id = $2 THEN 0 ELSE 1 END, expiry_date ASC NULLS LAST, batch_id ASC
+        FOR UPDATE
+      `, [medId, preferredBatchId]);
+
+      if (preferredBatchId !== null && !batchesRes.rows.some((batch) => Number(batch.batch_id) === preferredBatchId)) {
+        throw new Error(`Selected batch for "${medicine.generic_name}" is no longer available`);
+      }
 
       /*
        * UNIT CONVERSION — performed HERE on the server from the medicine's own
@@ -183,7 +223,18 @@ exports.createSale = async (req, res) => {
        * A legacy client that still sends only `quantity` (single doses)
        * keeps working unchanged.
        */
-      const packaging = normalizePackaging(medicine);
+      const preferredBatch = preferredBatchId === null
+        ? null
+        : batchesRes.rows.find((batch) => Number(batch.batch_id) === preferredBatchId);
+      const packaging = normalizePackaging(preferredBatch
+        ? { ...medicine, ...preferredBatch }
+        : medicine);
+      if (item.bottle_size_ml !== undefined && item.bottle_size_ml !== null && item.bottle_size_ml !== '') {
+        const bottleSize = Number(item.bottle_size_ml);
+        if (!Number.isFinite(bottleSize) || bottleSize <= 0) {
+          throw new Error(`Invalid bottle capacity for "${medicine.generic_name}"`);
+        }
+      }
       const dispensingUnit = String(item.dispensing_unit || 'SINGLE_DOSE').toUpperCase();
       if (!SELLING_UNITS.includes(dispensingUnit)) {
         throw new Error(`Invalid dispensing unit for medicine ID ${medId}`);
@@ -194,19 +245,6 @@ exports.createSale = async (req, res) => {
           `"${medicine.generic_name}" has no ${UNIT_LABELS[dispensingUnit]} packaging configured — set up its packaging to sell in that unit`
         );
       }
-
-      // Broken-package rule: whether single doses may be split out of a
-      // strip/box is a packaging rule, never something the till guesses.
-      if (
-        dispensingUnit === 'SINGLE_DOSE' &&
-        packaging.units_per_strip !== null &&
-        !packaging.allow_open_package
-      ) {
-        throw new Error(
-          `"${medicine.generic_name}" must be dispensed as whole strip(s)/box(es) — individual single doses cannot be split out`
-        );
-      }
-
       let packageQty;
       let qtyNeeded;
       if (item.package_qty !== undefined && item.package_qty !== null && item.package_qty !== '') {
@@ -238,28 +276,35 @@ exports.createSale = async (req, res) => {
         controlledMedicines.push(medicine);
       }
 
-      if (rxType === 'PRESCRIPTION' || rxType === 'CONTROLLED') {
-        // Prescription workflow must carry clinical dosing information.
+      const needsTabletDoseMath =
+        ['TABLET', 'CAPSULE'].includes(String(medicine.base_unit || '').toUpperCase()) ||
+        /\b(tablet|capsule|cap)s?\b/i.test(String(medicine.dosage_form || ''));
+      if ((rxType === 'PRESCRIPTION' || rxType === 'CONTROLLED') && needsTabletDoseMath) {
+        const dosePerIntake = Number(item.dose_per_admin);
+        const durationDays = Number(item.duration_days);
+        const frequencyCode = String(item.frequency_code || '').toUpperCase();
+        const knownFrequency = Object.prototype.hasOwnProperty.call(FREQUENCY_PER_DAY, frequencyCode) ||
+          ['PRN', 'STAT'].includes(frequencyCode);
+        const perDay = knownFrequency
+          ? frequencyPerDay(frequencyCode, item.frequency_interval)
+          : null;
+        const hasDuration = perDay === null ||
+          (Number.isInteger(durationDays) && durationDays >= 1);
         const hasDoseInfo =
-          item.dose_per_admin != null &&
-          item.frequency_code &&
-          item.duration_days != null;
-        if (!hasDoseInfo) {
+          Number.isFinite(dosePerIntake) && dosePerIntake > 0 &&
+          knownFrequency && hasDuration;
+        const manualOverride = item.is_manual_override === true;
+        if (!hasDoseInfo && !manualOverride) {
           throw new Error(
-            `${medicine.prescription_type === 'CONTROLLED' ? 'Controlled' : 'Prescription'} medicine "${medicine.generic_name}" needs dose, frequency and duration`
+            `${medicine.prescription_type === 'CONTROLLED' ? 'Controlled' : 'Prescription'} medicine "${medicine.generic_name}" needs dose, frequency and duration, or a pharmacist-entered manual quantity`
           );
         }
-        // Backend re-validates the required-dose calculation (read-only rule).
-        const perDay = frequencyPerDay(item.frequency_code, item.frequency_interval);
-        if (perDay !== null) {
-          const expectedMin = Math.ceil(
-            Number(item.dose_per_admin) * perDay * Number(item.duration_days)
-          );
-          if (
-            Number.isFinite(expectedMin) &&
-            Number(item.required_qty) > expectedMin * 1000
-          ) {
-            throw new Error(`Required dose for "${medicine.generic_name}" failed server-side validation`);
+        if (hasDoseInfo) {
+          const expectedQty = perDay === null
+            ? Math.ceil(dosePerIntake)
+            : Math.ceil(dosePerIntake * perDay * durationDays);
+          if (item.required_qty != null && Number(item.required_qty) !== expectedQty) {
+            throw new Error(`Calculated required quantity for "${medicine.generic_name}" did not match the dosage inputs`);
           }
         }
       }
@@ -267,13 +312,6 @@ exports.createSale = async (req, res) => {
       // Find eligible batches for this medicine (FEFO order — first-expired-
       // first-out). Stock can NEVER go below zero: allocation stops at what
       // exists and any shortfall aborts the whole transaction.
-      const batchesRes = await client.query(`
-        SELECT batch_id, stock_quantity, sell_price, units_per_package
-        FROM batches
-        WHERE medicine_id = $1 AND stock_quantity > 0 AND status = 'ACTIVE'
-        ORDER BY expiry_date ASC
-      `, [medId]);
-
       let remaining = qtyNeeded;
       for (const batch of batchesRes.rows) {
         if (remaining <= 0) break;
@@ -293,16 +331,14 @@ exports.createSale = async (req, res) => {
         }
 
         /*
-         * PRICE: batches store the price PER PACKAGING UNIT (e.g. per strip)
-         * while stock is counted in SINGLE DOSES — so the per-dose price is
-         * derived here on the server. React never sends a price.
+         * Batch prices are stored per base unit. The client never supplies
+         * the sale price; only the selected quantity is used here.
          */
         const unitPrice = parseFloat(batch.sell_price);
-        if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
           throw new Error(`Batch ${batch.batch_id} has an invalid price`);
         }
-        const dosesPerUnit = Math.max(1, parseInt(batch.units_per_package, 10) || 1);
-        const batchPerDosePrice = unitPrice / dosesPerUnit;
+        const batchPerDosePrice = unitPrice;
         /*
          * PRICE PER DISPENSING UNIT: the medicine's configured commercial
          * price wins when the pharmacist set one (a strip may intentionally
@@ -311,6 +347,9 @@ exports.createSale = async (req, res) => {
          * `sell_price` stays PER SINGLE DOSE so qty x price = total always.
          */
         const configuredPrice = configuredPriceFor(medicine, dispensingUnit);
+        if (configuredPrice !== null && configuredPrice <= 0) {
+          throw new Error(`The configured ${dispensingUnit} selling price for "${medicine.generic_name}" must be greater than zero.`);
+        }
         const perBasePrice = configuredPrice !== null
           ? configuredPrice / unitsPerPackage
           : batchPerDosePrice;
@@ -335,8 +374,11 @@ exports.createSale = async (req, res) => {
           frequency_interval: item.frequency_interval || null,
           duration_days: item.duration_days || null,
           route_of_admin: item.route_of_admin || null,
+          prescription_date: item.prescription_date || null,
           required_qty: item.required_qty || null,
-          counseling_note: item.counseling_note || null
+          counseling_note: item.counseling_note || null,
+          is_manual_override: Boolean(item.is_manual_override),
+          bottle_size_ml: item.bottle_size_ml ? Number(item.bottle_size_ml) : null,
         });
 
         stockMovementsRecords.push({
@@ -361,21 +403,94 @@ exports.createSale = async (req, res) => {
       }
     }
 
+    const subtotal = Number(calculatedTotal.toFixed(2));
+    const discountAmount = Number(discount || 0);
+    const taxAmount = Number(tax || 0);
+    if (!isCurrencyAmount(discountAmount) || discountAmount < 0 || discountAmount > subtotal) {
+      throw new Error('Discount must be a nonnegative amount no greater than the subtotal.');
+    }
+    if (!isCurrencyAmount(taxAmount) || taxAmount < 0) {
+      throw new Error('Additional charges must be a nonnegative amount with no more than two decimal places.');
+    }
+    const saleTotal = Number((subtotal - discountAmount + taxAmount).toFixed(2));
+    const paymentType = String(payment_type || 'FULL_CASH').toUpperCase();
+    if (!['FULL_CASH', 'CREDIT'].includes(paymentType)) {
+      throw new Error('Invalid payment type. Choose FULL_CASH or CREDIT.');
+    }
+    const initialPaid = paymentType === 'FULL_CASH' ? saleTotal : Number(paid_amount);
+    if (!isCurrencyAmount(initialPaid) || initialPaid < 0 || initialPaid > saleTotal) {
+      throw new Error('Paid amount must be between zero and the sale total, using no more than two decimal places.');
+    }
+    const roundedPaid = Number(initialPaid.toFixed(2));
+    const cashReceived = paymentType === 'FULL_CASH' && String(payment_method || 'CASH').toUpperCase() === 'CASH'
+      ? cash_received === undefined || cash_received === null || cash_received === '' ? saleTotal : Number(cash_received)
+      : null;
+    if (cashReceived !== null && (!isCurrencyAmount(cashReceived) || cashReceived < saleTotal)) {
+      throw new Error('Cash received must be a valid amount at least equal to the sale total.');
+    }
+    const changeDue = cashReceived === null ? 0 : Number((cashReceived - saleTotal).toFixed(2));
+    const balanceDue = Number((saleTotal - roundedPaid).toFixed(2));
+    if (paymentType === 'CREDIT' && balanceDue > 0 && !due_date) {
+      throw new Error('A due date is required when the sale has an unpaid balance.');
+    }
+    if (paymentType === 'CREDIT' && balanceDue > 0 && !String(customer_name || '').trim()) {
+      throw new Error('Customer name is required for a credit sale.');
+    }
+    const paymentStatus = balanceDue === 0 ? 'PAID' : roundedPaid > 0 ? 'PARTIAL' : 'UNPAID';
+
     // Insert sale header — timestamp is generated by PostgreSQL itself.
     const saleResult = await client.query(`
-      INSERT INTO sales (user_id, total_amount, subtotal, payment_method, override_reason, operation_id)
-      VALUES ($1, $2, $3, $4, $5, $6)
+      INSERT INTO sales (
+        user_id, total_amount, subtotal, discount, tax, paid_amount, cash_received, payment_method,
+        customer_name, customer_phone, due_date, override_reason, operation_id
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       RETURNING sale_id, sale_date
     `, [
       current_user_id,
-      calculatedTotal,
-      calculatedTotal,
+      saleTotal,
+      subtotal,
+      discountAmount,
+      taxAmount,
+      roundedPaid,
+      cashReceived,
       ['CASH', 'CARD', 'TRANSFER', 'OTHER'].includes(payment_method) ? payment_method : 'CASH',
+      String(customer_name || '').trim() || null,
+      String(customer_phone || '').trim() || null,
+      balanceDue > 0 ? due_date : null,
       override_reason || null,
       operation_id ? String(operation_id) : null
     ]);
 
     const saleId = saleResult.rows[0].sale_id;
+
+    const creditResult = await client.query(`
+      INSERT INTO credit_accounts (
+        transaction_type, sale_id, total_amount, paid_amount, balance_due,
+        payment_status, payment_method, party_name, phone_number, due_date, created_by
+      )
+      VALUES ('SALE', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      RETURNING credit_account_id
+    `, [
+      saleId, saleTotal, roundedPaid, balanceDue, paymentStatus, paymentType,
+      String(customer_name || '').trim() || 'Walk-in customer',
+      String(customer_phone || '').trim() || null,
+      balanceDue > 0 ? due_date : null,
+      current_user_id,
+    ]);
+
+    if (roundedPaid > 0) {
+      await client.query(`
+        INSERT INTO credit_payments (credit_account_id, amount, payment_method, recorded_by, notes)
+        VALUES ($1, $2, $3, $4, $5)
+      `, [
+        creditResult.rows[0].credit_account_id,
+        roundedPaid,
+        paymentType === 'FULL_CASH' ? (payment_method || 'CASH') : (payment_method || 'CASH'),
+        current_user_id,
+        paymentType === 'FULL_CASH' ? 'Payment at sale checkout' : 'Initial payment at credit sale checkout',
+      ]);
+    }
 
     // Apply batch updates and insert sale_items and stock_movements
     for (const bu of batchUpdates) {
@@ -387,13 +502,13 @@ exports.createSale = async (req, res) => {
 
     for (const si of saleItemsRecords) {
         await client.query(`
-            INSERT INTO sale_items (sale_id, batch_id, quantity, sell_price, total_price, package_qty, dispensing_unit, dose_per_admin, frequency_code, frequency_interval, duration_days, route_of_admin, required_qty, counseling_note)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            INSERT INTO sale_items (sale_id, batch_id, quantity, sell_price, total_price, package_qty, dispensing_unit, dose_per_admin, frequency_code, frequency_interval, duration_days, route_of_admin, prescription_date, required_qty, counseling_note, is_manual_override, bottle_size_ml)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         `, [
             saleId, si.batch_id, si.quantity, si.sell_price, si.total_price,
             si.package_qty, si.dispensing_unit, si.dose_per_admin, si.frequency_code,
-            si.frequency_interval, si.duration_days, si.route_of_admin,
-            si.required_qty, si.counseling_note
+            si.frequency_interval, si.duration_days, si.route_of_admin, si.prescription_date,
+            si.required_qty, si.counseling_note, si.is_manual_override, si.bottle_size_ml
         ]);
     }
 
@@ -417,11 +532,19 @@ exports.createSale = async (req, res) => {
     `, [
       current_user_id,
       saleId,
-      `Sale #${saleId} completed by ${req.user.full_name || req.user.username} — ${saleItemsRecords.length} item(s), total ETB ${calculatedTotal.toFixed(2)}${controlledMedicines.length ? ` (includes ${controlledMedicines.length} controlled medicine(s))` : ''}`,
+      `Sale #${saleId} completed by ${req.user.full_name || req.user.username} — ${saleItemsRecords.length} item(s), total ETB ${saleTotal.toFixed(2)}${controlledMedicines.length ? ` (includes ${controlledMedicines.length} controlled medicine(s))` : ''}`,
       JSON.stringify({
         operation_id: operation_id || null,
-        total_amount: calculatedTotal.toFixed(2),
+        subtotal: subtotal.toFixed(2),
+        discount: discountAmount.toFixed(2),
+        tax: taxAmount.toFixed(2),
+        total_amount: saleTotal.toFixed(2),
+        cash_received: cashReceived,
+        change_due: changeDue,
         payment_method: payment_method || 'CASH',
+        payment_type: paymentType,
+        paid_amount: roundedPaid,
+        balance_due: balanceDue,
         items: auditItemDetails,
         override_reason: override_reason || null,
       }),
@@ -454,14 +577,22 @@ exports.createSale = async (req, res) => {
     res.status(201).json({
       message: 'Sale completed successfully',
       sale_id: saleId,
-      total_amount: calculatedTotal,
+      subtotal,
+      discount: discountAmount,
+      tax: taxAmount,
+      total_amount: saleTotal,
+      paid_amount: roundedPaid,
+      cash_received: cashReceived,
+      change_due: changeDue,
+      balance_due: balanceDue,
+      payment_status: paymentStatus,
       sale_date: saleResult.rows[0].sale_date,
       operation_id: operation_id || null
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
     console.error('Error creating sale:', err.message);
-    const isClientError = /^(Insufficient stock|Cart must|Invalid |Controlled medicine|Prescription medicine|Each cart|Authenticated staff|Inactive medicine)/.test(err.message || '');
+    const isClientError = /^(Insufficient stock|Cart must|Invalid |Controlled medicine|Prescription medicine|Each cart|Authenticated staff|Inactive medicine|Paid amount|Cash received|Discount |Additional charges|A due date|Customer name|Choose FULL_CASH|Payment type|Calculated required quantity)/.test(err.message || '');
     try {
       await db.query(`
         INSERT INTO audit_logs (user_id, action, module, table_name, description, ip_address, user_agent, session_id, status)

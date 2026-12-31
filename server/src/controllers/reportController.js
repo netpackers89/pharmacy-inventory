@@ -176,12 +176,28 @@ exports.getSalesSeries = async (req, res) => {
 // ─── SALES REPORT ─────────────────────────────────────────────────────────────
 exports.getSalesReport = async (req, res) => {
   try {
-    const { from, to } = req.query;
+    const { from, to, search } = req.query;
     const params = [];
     let dateFilter = '';
     if (from && to) {
       params.push(from, to);
       dateFilter = `AND s.sale_date BETWEEN $1 AND $2`;
+    }
+
+    const detailParams = [...params];
+    let detailFilter = dateFilter;
+    const searchTerm = String(search || '').trim().toLowerCase();
+    if (searchTerm) {
+      detailParams.push(`%${searchTerm}%`);
+      const searchParam = `$${detailParams.length}`;
+      detailFilter += ` AND (
+        LOWER(COALESCE(s.invoice_number, '')) LIKE ${searchParam}
+        OR CAST(s.sale_id AS TEXT) LIKE ${searchParam}
+        OR LOWER(COALESCE(m.generic_name, '')) LIKE ${searchParam}
+        OR LOWER(COALESCE(m.brand_name, '')) LIKE ${searchParam}
+        OR LOWER(COALESCE(u.full_name, '')) LIKE ${searchParam}
+        OR TO_CHAR(s.sale_date, 'YYYY-MM-DD') LIKE ${searchParam}
+      )`;
     }
 
     const summary = await db.query(`
@@ -197,7 +213,7 @@ exports.getSalesReport = async (req, res) => {
 
     const detail = await db.query(`
       SELECT
-        s.sale_date, s.sale_id,
+        s.sale_date, s.sale_id, s.invoice_number,
         m.generic_name, m.brand_name,
         si.quantity, si.sell_price, si.discount, si.total_price,
         u.full_name AS pharmacist
@@ -206,9 +222,9 @@ exports.getSalesReport = async (req, res) => {
       JOIN batches b ON si.batch_id = b.batch_id
       JOIN medicines m ON b.medicine_id = m.medicine_id
       JOIN users u ON s.user_id = u.user_id
-      WHERE s.status = 'COMPLETED' ${dateFilter}
+      WHERE s.status = 'COMPLETED' ${detailFilter}
       ORDER BY s.sale_date DESC LIMIT 200
-    `, params);
+    `, detailParams);
 
     res.json({ summary: summary.rows[0], items: detail.rows });
   } catch (err) {
@@ -683,4 +699,3 @@ exports.getSchedule = async (req, res) => {
     res.status(500).json({ success: false, error: 'Unable to read the report schedule.' });
   }
 };
-

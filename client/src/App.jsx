@@ -11,12 +11,13 @@ import { BarcodeModal } from './components/BarcodeModal';
 import { AuthPage } from './pages/AuthPage';
 import { Dashboard } from './pages/Dashboard';
 import { Drugs } from './pages/Drugs';
-import { Import } from './pages/Import';
 import { Inventory } from './pages/Inventory';
 import { POS } from './pages/POS';
 import { Reports } from './pages/Reports';
 import { Settings } from './pages/Settings';
 import { Suppliers } from './pages/Suppliers';
+import { SupplierAccount } from './pages/SupplierAccount';
+import { CreditManagement } from './pages/CreditManagement';
 
 import { QrCode, EyeOff } from 'lucide-react';
 import { LiveIndicator } from './components/LiveIndicator';
@@ -53,6 +54,8 @@ export function AppContent() {
    */
   const [editMedicineId, setEditMedicineId] = useState(null);
   const [posPreset, setPosPreset] = useState(null);
+  const [resupplyRequest, setResupplyRequest] = useState(null);
+  const [openMedicineRegistration, setOpenMedicineRegistration] = useState(false);
 
   // Show the authentication page if not signed in
   if (!user) {
@@ -97,6 +100,16 @@ export function AppContent() {
     setActivePage('drugs');
   };
 
+  const handleRequestResupply = (medicineId, barcode = '', initialStock = false) => {
+    setResupplyRequest({ medicineId: String(medicineId), barcode, initialStock });
+    setActivePage('inventory-receive');
+  };
+
+  const handleRegisterMedicineForStock = () => {
+    setOpenMedicineRegistration(true);
+    setActivePage('drugs');
+  };
+
   return (
     <div className="app-container">
       {/* Sidebar Navigation */}
@@ -111,8 +124,6 @@ export function AppContent() {
       <div className="main-wrapper">
         <Header
           onScanClick={() => setIsBarcodeOpen(true)}
-          onSelectMedicine={() => setActivePage('pos')}
-          onNavigate={(page) => setActivePage(page)}
           toggleSidebar={() => setSidebarOpen(!sidebarOpen)}
           isSidebarOpen={sidebarOpen}
         />
@@ -125,29 +136,31 @@ export function AppContent() {
               onOpenPOS={handleSellMedicine}
               prefillCode={registerCode}
               onConsumePrefill={() => setRegisterCode(null)}
-              onNavigateImport={() => setActivePage('import')}
+              onNavigateImport={() => setActivePage('inventory-import')}
+              onRequestResupply={handleRequestResupply}
               editMedicineId={editMedicineId}
               onConsumeEditMedicine={() => setEditMedicineId(null)}
+              openRegistration={openMedicineRegistration}
+              onConsumeOpenRegistration={() => setOpenMedicineRegistration(false)}
             />
           )}
-          {activePage === 'inventory' && (
+          {['inventory', 'inventory-receive', 'inventory-adjustment', 'inventory-import'].includes(activePage) && (
             <Inventory
+              view={activePage === 'inventory-receive' ? 'receive'
+                : activePage === 'inventory-adjustment' ? 'adjustment'
+                  : activePage === 'inventory-import' ? 'import' : 'stock'}
               onNavigate={(page) => setActivePage(page)}
               onEditMedicine={handleEditMedicine}
               onSellMedicine={handleSellMedicine}
+              resupplyRequest={resupplyRequest}
+              onConsumeResupplyRequest={() => setResupplyRequest(null)}
+              onRegisterMedicine={handleRegisterMedicineForStock}
             />
           )}
-          {activePage === 'import' && (
-            isGuest ? (
-              <GuestOnlyPage
-                title="Import is unavailable in Guest Mode"
-                description="Bulk importing medicines and stock requires a pharmacy staff account."
-              />
-            ) : (
-              <Import />
-            )
-          )}
+          {activePage === 'credits' && <CreditManagement />}
+          {activePage === 'import' && <Inventory view="import" onNavigate={(page) => setActivePage(page)} />}
           {activePage === 'suppliers' && <Suppliers />}
+          {activePage === 'supplier-account' && <SupplierAccount onNavigate={(page) => setActivePage(page)} />}
           {activePage === 'pos' && (
             isGuest ? (
               <GuestOnlyPage

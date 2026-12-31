@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { emitDataUpdated } = require('../socket');
+const { normalizeMedicineStrength } = require('../utils/medicineStrength');
 
 /*
  * INVENTORY IMPORT SERVICE
@@ -27,15 +28,21 @@ const normText = (v) => clean(v).replace(/\s+/g, ' ').toLowerCase();
  * Normalize a strength string: "  500MG " -> "500 mg", "250  mcg" -> "250 mcg".
  * Inserts a single space between number and unit when missing.
  */
-const normStrength = (v) =>
-  normText(String(clean(v)).replace(/(\d)\s*(mg|g|mcg|μg|ug|ml|l|iu|units?|meq|mmol|%)\b/gi, '$1 $2'))
-    .replace(/\s*\/\s*/g, '/');
+const normStrength = (value) => {
+  try {
+    return normalizeMedicineStrength(value).toLowerCase();
+  } catch {
+    return normText(value);
+  }
+};
 
 const normalizePrescriptionType = (value) => {
   const normalized = normText(value).replace(/[\s_-]+/g, '');
+  if (!normalized) return null;
+  if (normalized === 'otc' || normalized === 'overthecounter') return 'OTC';
   if (normalized === 'rx' || normalized === 'prescription' || normalized === 'prescriptiononly') return 'PRESCRIPTION';
   if (normalized === 'controlled' || normalized === 'controlleddrug') return 'CONTROLLED';
-  return 'OTC';
+  throw new Error(`Invalid prescription classification "${value}". Use OTC, PRESCRIPTION, or CONTROLLED.`);
 };
 
 const normalizeMassUnit = (value) => {
@@ -155,7 +162,15 @@ function validateRow(row) {
   const hasBatchInfo = !!(row.batch_number || row.expiry_date || row.quantity);
 
   if (!row.generic_name) issues.push({ field: 'generic_name', label: 'Generic Name', message: 'Generic name is required' });
-  if (!row.strength) issues.push({ field: 'strength', label: 'Strength', message: 'Strength is required' });
+  if (!row.strength) {
+    issues.push({ field: 'strength', label: 'Strength', message: 'Strength is required' });
+  } else {
+    try {
+      row.strength = normalizeMedicineStrength(row.strength);
+    } catch (error) {
+      issues.push({ field: 'strength', label: 'Strength', message: error.message });
+    }
+  }
 
   if (hasBatchInfo) {
     if (!row.supplier) issues.push({ field: 'supplier', label: 'Supplier', message: 'Supplier is required' });
@@ -360,7 +375,7 @@ exports.confirmImport = async (rows, userId, mode = 'batch') => {
           ? await client.query(
             `UPDATE medicines SET
                generic_name=$1, brand_name=$2, strength=$3, mass=$4, mass_unit=$5, dosage_form=$6,
-               route=$7, manufacturer=$8, country=$9, image_url=$10, prescription_type=$11,
+               route=$7, manufacturer=$8, country=$9, image_url=$10, prescription_type=COALESCE($11, prescription_type),
                category_id=$12, sub_category_id=$13, description=$14, indications=$15,
                contraindications=$16, side_effects=$17, warnings=$18, storage_conditions=$19,
                pronunciation_english=$20, pronunciation_amharic=$21,

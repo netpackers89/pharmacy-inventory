@@ -271,8 +271,36 @@
 
 .batch-chips {
   display: flex;
+  align-items: center;
   gap: 0.45rem;
   flex-wrap: wrap;
+}
+.batch-edit-modal { width: min(1120px, 96vw); }
+.batch-edit-modal .resupply-form-layout { grid-template-columns: minmax(0, 1fr); }
+.batch-edit-modal .batch-edit-fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+.batch-edit-verified { grid-column: 1 / -1; display: flex; align-items: center; gap: 0.55rem; color: var(--text-secondary); font-size: 0.82rem; }
+.batch-edit-verified input { width: 17px; height: 17px; }
+.batch-edit-protection { margin-top: 1rem; }
+.batch-edit-protection p { margin: 0.25rem 0 0; }
+.stock-adjustment-modal { max-width: 760px !important; }
+.stock-adjustment-product { display: flex; align-items: center; gap: 0.8rem; padding: 0.8rem; margin-bottom: 1rem; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 6px; }
+.stock-adjustment-image { width: 58px; height: 58px; flex: 0 0 58px; object-fit: contain; border-radius: 4px; }
+.stock-adjustment-product > div { min-width: 0; display: grid; gap: 0.15rem; }
+.stock-adjustment-product strong { overflow-wrap: anywhere; }
+.stock-adjustment-product span, .stock-adjustment-product small { color: var(--text-muted); font-size: 0.78rem; }
+.stock-adjustment-preview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.6rem; margin-bottom: 1rem; }
+.stock-adjustment-preview > div { min-width: 0; display: grid; gap: 0.25rem; padding: 0.75rem 0.6rem; text-align: center; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 5px; }
+.stock-adjustment-preview span { color: var(--text-muted); font-size: 0.72rem; }
+.stock-adjustment-preview strong { font-size: 1.15rem; overflow-wrap: anywhere; }
+.stock-adjustment-preview strong small { color: var(--text-muted); font-size: 0.68rem; font-weight: 500; }
+.adjustment-increase { color: var(--success); }
+.adjustment-decrease { color: var(--danger); }
+@media (max-width: 600px) {
+  .stock-adjustment-preview { gap: 0.3rem; }
+  .stock-adjustment-preview > div { padding: 0.55rem 0.3rem; }
+  .stock-adjustment-preview strong { font-size: 0.94rem; }
+  .stock-adjustment-product { align-items: flex-start; }
+  .batch-chips > button { flex: 1 1 auto; justify-content: center; }
 }
 .chip {
   display: inline-flex;
@@ -494,4 +522,467 @@
   .bincard-identity__img,
   .bincard-batch-row { display: none !important; }
   @page { size: landscape; margin: 12mm; }
+}
+
+.modal-card.resupply-modal { max-width: 1120px; }
+.resupply-modal .form-grid > * { min-width: 0; }
+.resupply-modal .form-control { min-height: 44px; }
+.resupply-form-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) minmax(320px, 0.9fr);
+  align-items: start;
+  gap: 1rem;
+}
+.resupply-form-main { min-width: 0; }
+.resupply-summary-card {
+  position: sticky;
+  top: 24px;
+  align-self: start;
+  height: fit-content;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+}
+.resupply-summary-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; }
+.resupply-summary-card > .resupply-summary-heading h3 { margin: 0; color: var(--text-main); font-size: 0.95rem; }
+.resupply-edit-pill {
+  flex: 0 0 auto;
+  padding: 0.22rem 0.5rem;
+  border: 1px solid var(--info-border);
+  border-radius: 999px;
+  background: var(--info-bg);
+  color: var(--info);
+  font-size: 0.64rem;
+  font-weight: 850;
+  letter-spacing: 0.06em;
+}
+.resupply-summary-product { display: flex; align-items: center; gap: 0.65rem; min-width: 0; }
+.resupply-summary-thumb {
+  width: 52px;
+  height: 52px;
+  flex: 0 0 52px;
+  aspect-ratio: auto;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #f8fafc;
+}
+.resupply-summary-product > div { display: flex; flex-direction: column; min-width: 0; gap: 0.15rem; }
+.resupply-summary-product strong { color: var(--text-main); font-size: 0.8rem; overflow-wrap: anywhere; }
+.resupply-summary-product span { color: var(--text-muted); font-size: 0.7rem; overflow-wrap: anywhere; }
+.resupply-summary-card dl { display: grid; gap: 0.6rem; margin: 0; }
+.resupply-summary-card dl > div {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.55rem;
+  border-bottom: 1px solid var(--border);
+}
+.resupply-summary-card dt { color: var(--text-muted); font-size: 0.72rem; }
+.resupply-summary-card dd { margin: 0; color: var(--text-main); font-size: 0.74rem; font-weight: 750; text-align: right; }
+.resupply-summary-card .resupply-summary-balance dd { color: var(--warning); font-size: 0.84rem; }
+.resupply-summary-card .confirm-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; margin-top: 0.15rem; }
+.resupply-summary-card .confirm-actions .btn { min-width: 0; width: 100%; justify-content: center; }
+.resupply-summary-card .confirm-actions .btn-primary { grid-column: 1 / -1; }
+.resupply-edit-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: -0.35rem 0 1rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-md);
+  background: var(--info-bg);
+  color: var(--info);
+  font-size: 0.78rem;
+}
+.resupply-edit-banner strong { font-weight: 850; }
+.resupply-edit-banner span { color: var(--text-secondary); overflow-wrap: anywhere; }
+.resupply-modal .modal-header h2 { margin: 0; }
+.resupply-modal .modal-header .form-hint { display: block; margin-top: 0.25rem; max-width: 38rem; }
+.resupply-kicker {
+  display: block;
+  margin-bottom: 0.3rem;
+  color: var(--primary);
+  font-size: 0.68rem;
+  font-weight: 850;
+  letter-spacing: 0.12em;
+}
+.resupply-progress {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.7rem;
+  margin: 0 0 1.25rem;
+  padding: 0;
+  list-style: none;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+}
+.resupply-progress li {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 0.4rem;
+  color: var(--text-muted);
+  font-size: 0.73rem;
+  font-weight: 700;
+}
+.resupply-progress li span,
+.resupply-step-heading > span,
+.resupply-step-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 1.55rem;
+  height: 1.55rem;
+  border-radius: 50%;
+  background: var(--primary);
+  color: #fff;
+  font-size: 0.72rem;
+  font-weight: 800;
+}
+.resupply-step-heading {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+  margin-top: 0.35rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+.resupply-step-heading > span { width: 1.8rem; height: 1.8rem; }
+.resupply-step-heading > span,
+.resupply-step-badge { line-height: 1; }
+.resupply-step-heading h3 { margin: 0; color: var(--text-main); font-size: 0.95rem; }
+.resupply-step-heading p { margin: 0.2rem 0 0; color: var(--text-muted); font-size: 0.76rem; }
+.resupply-step-badge { width: auto !important; height: auto !important; padding: 0.25rem 0.55rem; border-radius: 999px !important; }
+.resupply-search-results {
+  display: grid;
+  max-height: 18rem;
+  margin-top: 0.4rem;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+}
+.resupply-search-result {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  min-height: 60px;
+  padding: 0.45rem 0.65rem;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: left;
+  font: inherit;
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+.resupply-search-result:last-child { border-bottom: 0; }
+.resupply-search-result:hover,
+.resupply-search-result:focus-visible { background: var(--surface-alt); outline: none; }
+.resupply-search-thumb {
+  width: 44px;
+  height: 44px;
+  aspect-ratio: auto;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #f8fafc;
+}
+.resupply-search-result__identity { display: flex; flex-direction: column; min-width: 0; gap: 0.15rem; }
+.resupply-search-result__identity > span:last-child { color: var(--text-muted); font-size: 0.68rem; overflow-wrap: anywhere; }
+.resupply-search-result__title { color: var(--text-main); font-size: 0.8rem; font-weight: 800; }
+.resupply-search-result__title small { color: var(--text-secondary); font-size: 0.7rem; font-weight: 500; }
+.resupply-stock-pill {
+  padding: 0.2rem 0.45rem;
+  border-radius: 999px;
+  background: var(--success-bg);
+  color: var(--success);
+  font-size: 0.66rem;
+  font-weight: 750;
+  white-space: nowrap;
+}
+.resupply-stock-pill.is-low { background: var(--warning-bg); color: var(--warning); }
+.resupply-result-price { color: var(--text-main); font-size: 0.7rem; font-weight: 800; white-space: nowrap; }
+.resupply-result-price small { color: var(--text-muted); font-size: 0.64rem; font-weight: 500; }
+.resupply-search-empty { margin: 0; padding: 0.8rem; color: var(--text-muted); font-size: 0.8rem; }
+.resupply-selected-medicine {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  grid-column: 1 / -1;
+}
+.resupply-selected-medicine .resupply-medicine-summary { flex: 1; }
+.resupply-change-medicine { align-self: flex-start; }
+.resupply-selected-photo {
+  position: relative;
+  display: grid;
+  flex: 0 0 64px;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: #f8fafc;
+}
+.resupply-selected-photo .medicine-image { width: 100%; height: 100%; aspect-ratio: auto; object-fit: contain; }
+.resupply-photo-update {
+  position: absolute;
+  inset: auto 0 0;
+  width: 100%;
+  padding: 0.15rem;
+  border: 0;
+  background: rgba(15, 23, 42, 0.78);
+  color: #fff;
+  font-size: 0.56rem;
+  cursor: pointer;
+}
+.resupply-medicine-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-md);
+  background: var(--info-bg);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+.resupply-medicine-summary strong { color: var(--text-main); font-size: 0.95rem; }
+.resupply-medicine-summary b { color: var(--text-main); }
+.resupply-total-stock {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--info-border);
+  border-radius: var(--radius-md);
+  background: var(--info-bg);
+  color: var(--text-secondary);
+}
+.resupply-total-stock strong { color: var(--text-main); font-size: 1rem; }
+.resupply-total-stock__formula { font-size: 0.78rem; }
+.resupply-verify-package { display: flex; align-items: flex-start; gap: 0.45rem; font-size: 0.76rem; }
+.resupply-balance {
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-weight: 800;
+}
+.supplier-payment-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+  gap: 0.8rem;
+}
+.supplier-payment-grid .form-group { min-width: 0; }
+.supplier-payment-grid .form-control { min-width: 0; height: 44px; }
+.resupply-readonly-value {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0.25rem 0;
+  color: var(--text-main);
+  font-size: 0.9rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+.resupply-readonly-value small { color: var(--text-muted); font-size: 0.69rem; font-weight: 500; }
+.supplier-payment-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 0.9rem 0 0;
+  padding: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-alt);
+}
+.supplier-payment-kpis > div { min-width: 0; display: grid; align-content: start; gap: 0.25rem; }
+.supplier-payment-kpis dt { color: var(--text-muted); font-size: 0.7rem; }
+.supplier-payment-kpis dd { margin: 0; color: var(--text-main); font-size: 0.86rem; font-weight: 800; overflow-wrap: anywhere; }
+.supplier-payment-kpis > div:nth-child(2) dd { color: var(--warning); }
+.supplier-payment-status {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.45rem;
+  padding: 0.18rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 0.68rem;
+  font-weight: 850;
+  letter-spacing: 0.03em;
+}
+.supplier-payment-status--paid { border-color: var(--success-border); background: var(--success-bg); color: var(--success); }
+.supplier-payment-status--partial { border-color: var(--warning-border); background: var(--warning-bg); color: var(--warning); }
+.supplier-payment-status--unpaid { border-color: var(--border-strong); background: var(--surface); color: var(--text-secondary); }
+.supplier-payment-lock-note { margin: 0.55rem 0 0; }
+.tabular-nums { font-variant-numeric: tabular-nums; }
+.resupply-mobile-actions { display: none; }
+.resupply-register-hint { display: block; margin-top: 0.45rem; }
+.resupply-register-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 800;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.resupply-quick-supplier {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+  gap: 0.6rem;
+  margin-top: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-alt);
+}
+.resupply-quick-supplier .form-group { margin: 0; }
+.resupply-quick-supplier > button { grid-column: 1 / -1; justify-self: start; }
+.resupply-expiry-alert {
+  grid-column: 1 / -1;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.resupply-expiry-alert--expired {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.resupply-price-summary {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.65rem;
+  padding: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-alt);
+}
+.resupply-price-summary > div { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.resupply-price-summary span { color: var(--text-muted); font-size: 0.72rem; }
+.resupply-price-summary strong { color: var(--text-main); font-size: 0.95rem; overflow-wrap: anywhere; }
+.resupply-price-summary .resupply-price-summary__profit strong { color: var(--success); font-size: 1.05rem; }
+
+@media (max-width: 560px) {
+  .resupply-modal .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .resupply-price-summary { grid-template-columns: minmax(0, 1fr); }
+  .resupply-progress { justify-content: flex-start; gap: 0.65rem; padding-bottom: 0.2rem; }
+  .resupply-progress li { font-size: 0.63rem; white-space: nowrap; }
+  .resupply-selected-medicine { flex-direction: column; }
+  .resupply-change-medicine { align-self: flex-start; }
+  .resupply-search-result { grid-template-columns: 40px minmax(0, 1fr) auto; }
+  .resupply-search-thumb { width: 40px; height: 40px; }
+  .resupply-result-price { grid-column: 2 / -1; }
+  .resupply-form-layout { grid-template-columns: minmax(0, 1fr); }
+  .resupply-quick-supplier { grid-template-columns: minmax(0, 1fr); }
+  .supplier-payment-grid { grid-template-columns: minmax(0, 1fr); }
+  .supplier-payment-kpis { grid-template-columns: minmax(0, 1fr); gap: 0.55rem; }
+}
+@media (min-width: 561px) and (max-width: 840px) {
+  .resupply-form-layout { grid-template-columns: minmax(0, 1fr); }
+  .resupply-summary-card { position: static; }
+}
+
+@media (min-width: 841px) {
+  .modal-overlay:has(.resupply-modal) { align-items: center; padding: 1.25rem; }
+  .modal-card.resupply-modal { width: min(1120px, 96vw); max-height: calc(100dvh - 40px); border-radius: var(--radius-lg); }
+}
+
+@media (max-width: 767px) {
+  .modal-card.resupply-modal { padding-bottom: calc(6.5rem + env(safe-area-inset-bottom)); }
+  .resupply-form-layout { grid-template-columns: minmax(0, 1fr); }
+  .resupply-summary-card { display: none; }
+  .resupply-mobile-actions {
+    position: fixed;
+    z-index: 1300;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    display: grid;
+    gap: 0.45rem;
+    padding: 0.55rem 0.85rem calc(0.55rem + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: 0 -6px 20px rgba(15, 23, 42, 0.12);
+  }
+  .resupply-mobile-actions > .btn-primary { width: 100%; min-height: 44px; justify-content: center; }
+  .resupply-mobile-actions__secondary { display: flex; justify-content: flex-end; gap: 0.45rem; }
+  .resupply-mobile-actions__secondary .btn { min-height: 38px; padding: 0.4rem 0.65rem; font-size: 0.75rem; }
+}
+
+.resupply-margin-presets {
+  min-width: 0;
+  margin: 0 0 0.9rem;
+  padding: 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.resupply-margin-presets legend {
+  padding: 0 0.25rem;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+.resupply-margin-presets__options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+.resupply-margin-presets__options button {
+  min-height: 40px;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.resupply-margin-presets__options button.selected {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #fff;
+}
+.resupply-margin-presets__options input {
+  width: min(7rem, 100%);
+  min-height: 40px;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-main);
 }

@@ -229,16 +229,25 @@ const isCacheableImageUrl = (url) => {
   return /^(https?:\/\/|\/)/i.test(trimmed);
 };
 
+const isSameOriginImageUrl = (url) => {
+  if (!isCacheableImageUrl(url) || typeof window === 'undefined') return false;
+  try {
+    return new URL(url, window.location.href).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Download a medicine picture and store the BLOB in IndexedDB, keyed by the
- * medicine id. Safe to call repeatedly: if the source URL has not changed the
- * stored copy is kept, and the network is never hit twice for the same image.
+ * medicine id. Only same-origin images are fetched because cross-origin
+ * downloads require CORS headers; external images can still render normally.
  */
 export const cacheMedicineImage = async (med) => {
   const id = med?.medicine_id;
   const url = clean(med?.image_url);
   if (!isOfflineStorageAvailable() || id === undefined || id === null) return false;
-  if (!isCacheableImageUrl(url)) return false;
+  if (!isSameOriginImageUrl(url)) return false;
 
   const medicineId = String(id);
 
@@ -279,7 +288,7 @@ export const cacheMedicineImage = async (med) => {
  * Stops immediately on the first failure.
  */
 export const cacheMedicineImages = async (medicines, limit = PREFETCH_IMAGE_LIMIT) => {
-  const list = (Array.isArray(medicines) ? medicines : []).filter((m) => isCacheableImageUrl(clean(m?.image_url)));
+  const list = (Array.isArray(medicines) ? medicines : []).filter((m) => isSameOriginImageUrl(clean(m?.image_url)));
   let done = 0;
   for (const med of list) {
     if (done >= limit) break;

@@ -165,6 +165,10 @@
 .choice-btn {
   flex: 1;
   min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.35rem;
   padding: 0.75rem;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
@@ -173,7 +177,15 @@
   font-weight: 700;
   cursor: pointer;
   transition: all var(--transition-fast);
+  text-align: left;
 }
+.choice-btn small {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-weight: 450;
+  line-height: 1.4;
+}
+.choice-btn.selected small { color: var(--text-secondary); }
 .choice-btn:hover { background: var(--surface-hover); }
 .choice-btn.selected {
   border-color: var(--primary);
@@ -524,6 +536,81 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.modal-card.medicine-form-modal { max-width: 820px; }
+.medicine-form-modal .modal-header h2 { margin: 0; }
+.medicine-form-modal .modal-header .form-hint { display: block; margin-top: 0.25rem; }
+.medicine-form-modal .form-grid > * { min-width: 0; }
+.category-picker__notice {
+  grid-column: 1 / -1;
+  padding: 0.7rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+.drug-clinical-details {
+  margin: 0 0 1.25rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+.drug-clinical-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 48px;
+  padding: 0.75rem 1rem;
+  background: var(--surface-alt);
+  color: var(--text-main);
+  cursor: pointer;
+  font-size: 0.86rem;
+  font-weight: 800;
+  list-style-position: inside;
+}
+.drug-clinical-details > summary span { color: var(--text-muted); font-size: 0.74rem; font-weight: 500; }
+.drug-clinical-details[open] > .drug-section { margin: 0; border-radius: 0; }
+.medicine-live-preview {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  margin-bottom: 1rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-alt);
+}
+.medicine-live-preview__image {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  aspect-ratio: auto;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #f8fafc;
+}
+.medicine-live-preview > div { display: flex; flex-direction: column; min-width: 0; gap: 0.2rem; }
+.medicine-live-preview strong { color: var(--text-main); font-size: 0.86rem; overflow-wrap: anywhere; }
+.medicine-live-preview span { color: var(--text-muted); font-size: 0.73rem; overflow-wrap: anywhere; }
+.medicine-form-modal .confirm-actions {
+  position: sticky;
+  bottom: -1rem;
+  z-index: 3;
+  flex-wrap: wrap;
+  margin-inline: -1rem;
+  padding: 0.75rem 1rem;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+@media (max-width: 560px) {
+  .drug-clinical-details > summary { align-items: flex-start; flex-direction: column; gap: 0.2rem; }
+  .medicine-form-modal .stock-choice-row { flex-direction: column; }
+  .medicine-form-modal .confirm-actions > button { flex: 1 1 100%; }
+  .medicine-form-modal .choice-btn { min-width: 0; width: 100%; }
 }
 .medicine-card__meta {
   margin: 0.35rem 0 0;

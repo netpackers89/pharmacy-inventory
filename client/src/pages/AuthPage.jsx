@@ -138,6 +138,7 @@ export const AuthPage = () => {
           <div className="auth-brand">
             <span className="auth-logo">NP</span>
             <span className="auth-brand-name">NET-PHARMA</span>
+          
           </div>
           <button
             type="button"

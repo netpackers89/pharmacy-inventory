@@ -135,7 +135,6 @@
   box-shadow: var(--shadow-xs);
 }
 .nav-item:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
-
 .sidebar-guest-note {
   margin: 0.4rem 0.9rem;
   padding: 0.55rem 0.7rem;

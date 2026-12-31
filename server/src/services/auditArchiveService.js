@@ -8,16 +8,14 @@ const path = require('path');
 const ExcelJS = require('exceljs');
 const db = require('../config/db');
 
-const RETENTION_MONTHS = Math.max(1, Number(process.env.AUDIT_ARCHIVE_RETENTION_MONTHS || 2));
 const DELETE_BATCH_SIZE = Math.min(10000, Math.max(100, Number(process.env.AUDIT_ARCHIVE_DELETE_BATCH_SIZE || 5000)));
 const ARCHIVE_DIR = path.resolve(process.env.AUDIT_ARCHIVE_DIR || path.join(__dirname, '../../audit-archives'));
 const LOCK_KEY = 'pharmacy_audit_archive_cleanup';
+const TECHNICAL_MODULES = ['AUTH', 'SYSTEM', 'TECHNICAL'];
 
 function archiveWindow(now = new Date()) {
-  // Archive closed calendar months only; this avoids moving period boundaries
-  // and makes the job idempotent. At least two full months remain live.
-  const periodEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - RETENTION_MONTHS, 1));
-  const key = `before_${periodEnd.toISOString().slice(0, 7)}`;
+  const periodEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const key = `technical_before_${periodEnd.toISOString().slice(0, 7)}`;
   return { periodEnd, periodKey: key };
 }
 
@@ -87,7 +85,12 @@ async function archiveEligibleAuditLogs() {
     if (job?.status === 'DELETED') return { skipped: true, reason: 'Period already archived', job };
 
     if (!job) {
-      const first = await client.query('SELECT MIN(created_at) AS period_start, COUNT(*)::int AS record_count FROM audit_logs WHERE created_at < $1 AND archive_job_id IS NULL', [periodEnd]);
+      const first = await client.query(
+        `SELECT MIN(created_at) AS period_start, COUNT(*)::int AS record_count
+         FROM audit_logs
+         WHERE created_at < $1 AND archive_job_id IS NULL AND module = ANY($2::text[])`,
+        [periodEnd, TECHNICAL_MODULES]
+      );
       const count = first.rows[0]?.record_count || 0;
       if (!count) return { skipped: true, reason: 'No eligible audit records' };
       const inserted = await client.query(
@@ -101,7 +104,8 @@ async function archiveEligibleAuditLogs() {
     if (job.status === 'GENERATING' || (job.status === 'FAILED' && !job.file_name)) {
       const rowsResult = await client.query(
         `SELECT al.*, u.full_name, u.role FROM audit_logs al LEFT JOIN users u ON u.user_id = al.user_id
-         WHERE al.created_at < $1 AND al.archive_job_id IS NULL ORDER BY al.audit_id`, [periodEnd]
+         WHERE al.created_at < $1 AND al.archive_job_id IS NULL AND al.module = ANY($2::text[])
+         ORDER BY al.audit_id`, [periodEnd, TECHNICAL_MODULES]
       );
       const rows = rowsResult.rows;
       if (!rows.length) throw new Error('No unarchived records available for this archive job');
@@ -116,7 +120,10 @@ async function archiveEligibleAuditLogs() {
       const hash = crypto.createHash('sha256').update(content).digest('hex');
       await fs.rename(tempPath, finalPath);
       await client.query('UPDATE audit_archive_jobs SET file_name=$1, file_hash=$2, status=\'GENERATED\' WHERE archive_job_id=$3', [fileName, hash, job.archive_job_id]);
-      await client.query('UPDATE audit_logs SET archive_job_id=$1 WHERE created_at < $2 AND archive_job_id IS NULL', [job.archive_job_id, periodEnd]);
+      await client.query(
+        'UPDATE audit_logs SET archive_job_id=$1 WHERE created_at < $2 AND archive_job_id IS NULL AND module = ANY($3::text[])',
+        [job.archive_job_id, periodEnd, TECHNICAL_MODULES]
+      );
       const marked = await client.query('SELECT COUNT(*)::int AS count FROM audit_logs WHERE archive_job_id=$1', [job.archive_job_id]);
       if (marked.rows[0].count !== rows.length) throw new Error('Database export verification failed');
       await client.query("UPDATE audit_archive_jobs SET status='VERIFIED', verified_at=NOW(), notification_status='READY' WHERE archive_job_id=$1", [job.archive_job_id]);
@@ -138,9 +145,32 @@ async function archiveEligibleAuditLogs() {
       job.status = 'VERIFIED';
     }
 
-    // VERIFIED means exported and integrity-checked only. Deletion is a
-    // separate, explicit action guarded by two administrator acknowledgements.
-    return { success: true, pendingApproval: job.status === 'VERIFIED', jobId: job.archive_job_id };
+    if (job.status === 'VERIFIED') {
+      await client.query('BEGIN');
+      try {
+        let deleted = 0;
+        while (true) {
+          const result = await client.query(
+            `DELETE FROM audit_logs WHERE audit_id IN (
+               SELECT audit_id FROM audit_logs WHERE archive_job_id = $1 AND module = ANY($3::text[]) LIMIT $2
+             ) RETURNING audit_id`,
+            [job.archive_job_id, DELETE_BATCH_SIZE, TECHNICAL_MODULES]
+          );
+          deleted += result.rowCount;
+          if (result.rowCount < DELETE_BATCH_SIZE) break;
+        }
+        if (deleted !== Number(job.record_count)) {
+          throw new Error(`Eligible log count changed during cleanup (${deleted}/${job.record_count})`);
+        }
+        await client.query("UPDATE audit_archive_jobs SET status='DELETED', deleted_at=NOW() WHERE archive_job_id=$1", [job.archive_job_id]);
+        await client.query('COMMIT');
+        return { success: true, deleted, jobId: job.archive_job_id };
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      }
+    }
+    return { success: true, pendingApproval: false, jobId: job.archive_job_id };
   } catch (error) {
     console.error('[AUDIT_ARCHIVE]', error.message);
     try { await client.query("UPDATE audit_archive_jobs SET status='FAILED', failure_reason=$1 WHERE period_key=$2 AND status <> 'DELETED'", [error.message, archiveWindow().periodKey]); } catch (_) {}
@@ -154,7 +184,10 @@ async function archiveEligibleAuditLogs() {
 async function getArchiveOverview() {
   const { periodEnd } = archiveWindow();
   const [eligible, jobs, databaseSize, largestTables] = await Promise.all([
-    db.query('SELECT COUNT(*)::int AS count FROM audit_logs WHERE created_at < $1 AND archive_job_id IS NULL', [periodEnd]),
+    db.query(
+      'SELECT COUNT(*)::int AS count FROM audit_logs WHERE created_at < $1 AND archive_job_id IS NULL AND module = ANY($2::text[])',
+      [periodEnd, TECHNICAL_MODULES]
+    ),
     db.query(`SELECT j.*, COALESCE(a.approval_count, 0)::int AS approval_count
               FROM audit_archive_jobs j
               LEFT JOIN (SELECT archive_job_id, COUNT(*) AS approval_count FROM audit_archive_approvals GROUP BY archive_job_id) a
@@ -168,7 +201,7 @@ async function getArchiveOverview() {
   const limitMb = Math.max(1, Number(process.env.DATABASE_STORAGE_LIMIT_MB || 500));
   const usedBytes = Number(databaseSize.rows[0]?.bytes || 0);
   return {
-    retentionMonths: RETENTION_MONTHS, nextCutoff: periodEnd, eligibleRecords: eligible.rows[0].count, jobs: jobs.rows,
+    retentionPeriod: 'current calendar month', nextCutoff: periodEnd, eligibleRecords: eligible.rows[0].count, jobs: jobs.rows,
     storage: { estimated: true, limitMb, usedBytes, availableBytes: Math.max(0, limitMb * 1024 * 1024 - usedBytes), largestTables: largestTables.rows },
   };
 }
@@ -214,4 +247,13 @@ function startAuditArchiveScheduler() {
   return setInterval(runIfDue, 12 * 60 * 60 * 1000);
 }
 
-module.exports = { archiveEligibleAuditLogs, getArchiveOverview, acknowledgeArchive, cleanupApprovedArchive, startAuditArchiveScheduler, ARCHIVE_DIR };
+module.exports = {
+  archiveEligibleAuditLogs,
+  getArchiveOverview,
+  acknowledgeArchive,
+  cleanupApprovedArchive,
+  startAuditArchiveScheduler,
+  archiveWindow,
+  TECHNICAL_MODULES,
+  ARCHIVE_DIR,
+};

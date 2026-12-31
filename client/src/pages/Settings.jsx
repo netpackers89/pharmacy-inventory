@@ -1801,7 +1801,7 @@ const AuditPanel = () => {
           <div>
             <h3 style={{ margin: 0 }}>Audit Archive</h3>
             <p style={{ margin: "0.3rem 0 0", color: "var(--text-muted)", fontSize: "0.82rem" }}>
-              Audit logs are retained for {archiveInfo?.retentionMonths || 2} months. Operational data is never included; cleanup stays locked until two active administrators acknowledge the verified archive.
+              Technical authentication logs are retained for the current calendar month. Older technical logs are archived and removed automatically; sales, finance, inventory, and security history are retained.
             </p>
           </div>
           <button type="button" className="btn btn-secondary btn-sm" onClick={loadArchives}>Refresh archive status</button>
@@ -1814,7 +1814,7 @@ const AuditPanel = () => {
               </p>
             )}
             <p style={{ margin: "0.8rem 0", fontSize: "0.84rem" }}>
-              Upcoming cleanup: <strong>{archiveInfo.eligibleRecords || 0}</strong> eligible audit record{archiveInfo.eligibleRecords === 1 ? "" : "s"} before {new Date(archiveInfo.nextCutoff).toLocaleDateString()}.
+              Eligible technical logs: <strong>{archiveInfo.eligibleRecords || 0}</strong> older than {new Date(archiveInfo.nextCutoff).toLocaleDateString()}.
             </p>
             {(archiveInfo.jobs || []).slice(0, 5).map((job) => (
               <div key={job.archive_job_id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", borderTop: "1px solid var(--border)", padding: "0.55rem 0", fontSize: "0.82rem" }}>

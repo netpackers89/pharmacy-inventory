@@ -1,5 +1,5 @@
 import React from 'react';
-import { LayoutDashboard, Pill, Boxes, ShoppingCart, Activity, Settings as SettingsIcon, Truck, X, LogOut, Upload } from 'lucide-react';
+import { LayoutDashboard, Pill, Boxes, ShoppingCart, Activity, Settings as SettingsIcon, X, LogOut, CreditCard } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import './Sidebar.css';
 
@@ -9,9 +9,9 @@ export const Sidebar = ({ activePage, setActivePage, isOpen, onClose }) => {
   const navItems = [
     { id: 'dashboard', label: 'Dashboard',  icon: LayoutDashboard },
     { id: 'drugs',     label: 'Medicines',  icon: Pill },
-    { id: 'inventory', label: 'Inventory',  icon: Boxes },
-    { id: 'import',    label: 'Import',     icon: Upload },
     { id: 'pos',       label: 'POS',        icon: ShoppingCart },
+    { id: 'inventory', label: 'Inventory',  icon: Boxes },
+    { id: 'credits',   label: 'Cash & Credit', icon: CreditCard },
     { id: 'reports',   label: 'Reports',    icon: Activity },
     { id: 'settings',  label: 'Settings',   icon: SettingsIcon },
   ];
@@ -35,6 +35,7 @@ export const Sidebar = ({ activePage, setActivePage, isOpen, onClose }) => {
           <div>
             <span className="sidebar-brand-name">NET-PHARMA</span>
             <span className="sidebar-brand-tag">Inventory Suite</span>
+            
           </div>
           {/* X close — visible only on mobile */}
           <button
@@ -50,7 +51,9 @@ export const Sidebar = ({ activePage, setActivePage, isOpen, onClose }) => {
         <nav className="sidebar-nav">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const isActive = activePage === item.id;
+            const isActive = item.id === 'inventory'
+              ? activePage.startsWith('inventory') || activePage === 'import'
+              : activePage === item.id;
             return (
               <div
                 key={item.id}
@@ -105,6 +108,7 @@ export const Sidebar = ({ activePage, setActivePage, isOpen, onClose }) => {
           </div>
 
           <p className="sidebar-copyright">© 2026 NET-PHARMA · Netsanet Desta</p>
+          <h5 className='sidebar-copyright'>V 2.0.01</h5>
         </div>
       </aside>
     </>

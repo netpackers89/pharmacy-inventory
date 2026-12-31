@@ -2,11 +2,15 @@ const express = require('express');
 const router = express.Router();
 const medicineController = require('../controllers/medicineController');
 const { requireAdmin } = require('../middleware/auth');
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 // NOTE: authentication is enforced GLOBALLY in app.js before any router
 // runs — every request here is already authenticated with an open session.
 // Reads are available to all authenticated staff.
 router.get('/', medicineController.getAllMedicines);
+router.get('/setup-template', medicineController.setupTemplate);
+router.post('/setup-import/preview', express.raw({ type: XLSX_MIME, limit: '5mb' }), medicineController.previewSetupImport);
+router.post('/setup-import/confirm', express.raw({ type: XLSX_MIME, limit: '5mb' }), medicineController.confirmSetupImport);
 router.get('/:id', medicineController.getMedicineById);
 router.post('/', medicineController.addMedicine);
 router.put('/:id', medicineController.updateMedicine);

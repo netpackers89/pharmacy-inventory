@@ -512,6 +512,7 @@
 }
 .lm-batch-table { min-width: 560px; }
 .lm-batch-table .badge { font-size: 0.68rem; }
+.lm-batch-qr { max-width: 12rem; overflow-wrap: anywhere; }
 
 /* ── Stock / pricing / supplier panels ──────────────────────────────────── */
 .lm__extra-grid {
@@ -671,7 +672,6 @@
   .lm__footer-bar { justify-content: flex-end; padding: 0.85rem 1.75rem; }
   .lm__footer-bar .btn { flex: 0 0 auto; min-width: 160px; }
 }
-
 
 
 

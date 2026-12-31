@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import './Suppliers.css';
-import { Plus, Edit, Phone, MapPin, Truck, Download } from 'lucide-react';
+import { Plus, Edit, Phone, MapPin, Truck, Download, Search } from 'lucide-react';
 import { suppliersAPI } from '../services/api';
 import { useToast } from '../context/ToastContext';
 import { useGuestGuard } from '../hooks/useGuestGuard';
@@ -15,7 +15,18 @@ export const Suppliers = () => {
   const [loadError, setLoadError] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
+  const [search, setSearch] = useState('');
   const [formData, setFormData] = useState({ name: '', location: '', contact_info: '' });
+
+  const filteredSuppliers = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return suppliers;
+    return suppliers.filter((supplier) =>
+      [supplier.name, supplier.contact_info].some((value) =>
+        String(value || '').toLowerCase().includes(query)
+      )
+    );
+  }, [search, suppliers]);
 
   const fetchSuppliers = () => {
     setLoading(true);
@@ -64,9 +75,9 @@ export const Suppliers = () => {
   };
 
   const handleExport = () => downloadCsv({
-    rows: suppliers,
+    rows: filteredSuppliers,
     columns: [
-      { key: 'id', label: 'Supplier ID' },
+      { key: 'supplier_id', label: 'Supplier ID' },
       { key: 'name', label: 'Supplier Name' },
       { key: 'location', label: 'Location' },
       { key: 'contact_info', label: 'Contact Info' },
@@ -92,6 +103,22 @@ export const Suppliers = () => {
         </div>
       </div>
 
+      <div className="suppliers-toolbar">
+        <div className="smart-search-input-wrap" style={{ maxWidth: '380px' }}>
+          <Search size={15} />
+          <input
+            type="text"
+            placeholder="Search supplier name or phone…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            aria-label="Search suppliers by name or phone"
+          />
+        </div>
+        <span className="suppliers-result-count">
+          {filteredSuppliers.length} of {suppliers.length} supplier{suppliers.length === 1 ? '' : 's'}
+        </span>
+      </div>
+
       <div className="table-container">
         {loading ? (
           <TableSkeleton rows={6} cols={[14, 26, 28, 24]} />
@@ -114,7 +141,7 @@ export const Suppliers = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {suppliers.map(sup => (
+                  {filteredSuppliers.map(sup => (
                     <tr key={sup.supplier_id}>
                       <td><span className="badge badge-neutral">SUP-{String(sup.supplier_id).padStart(3, '0')}</span></td>
                       <td><strong className="td-strong">{sup.name}</strong></td>
@@ -131,11 +158,18 @@ export const Suppliers = () => {
                       </td>
                     </tr>
                   ))}
+                  {filteredSuppliers.length === 0 && (
+                    <tr>
+                      <td colSpan="5" style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)' }}>
+                        No suppliers match “{search.trim()}”.
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
             <div className="table-footer">
-              <span>{suppliers.length} supplier{suppliers.length === 1 ? '' : 's'}</span>
+              <span>{filteredSuppliers.length} supplier{filteredSuppliers.length === 1 ? '' : 's'}</span>
             </div>
           </>
         )}
